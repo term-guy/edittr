@@ -126,6 +126,24 @@ pub struct State {
     bookmarks: Vec<usize>,
     /// Merge conflicts, for a version of the text.
     conflicts: (Option<u64>, Arc<Vec<conflicts::Conflict>>),
+    /// The other view of this text (split editor on the same file), parked while this one shows:
+    /// its own selections and scroll requests, kept on their text through edits.
+    parked: Option<Box<View>>,
+}
+
+/// What differs between two views of the same text.
+#[derive(Default)]
+struct View {
+    sels: Vec<Sel>,
+    preferred_x: Option<f32>,
+    drag: Option<Drag>,
+    goto_press: Option<usize>,
+    last_press: Option<(f64, Pos2, u8)>,
+    reveal: Option<bool>,
+    scroll_line: Option<f32>,
+    scroll_to: Option<f32>,
+    arrow_repeat: Option<f64>,
+    minimap_drag: bool,
 }
 
 impl State {
@@ -270,9 +288,51 @@ impl State {
         self.bookmarks.iter().map(|&b| ix.line_of_byte(b)).collect()
     }
 
-    /// Move the bookmarks through the edits made since the last call, onto line starts.
+    /// Switches to the other view of this text (see `parked`); the first switch starts it
+    /// where this one is. Switching twice comes back.
+    pub fn swap_view(&mut self, text: &str, version: u64) {
+        self.sync_bookmarks(text, version);
+        let parked = self.parked.get_or_insert_with(|| {
+            Box::new(View {
+                sels: self.sels.clone(),
+                ..Default::default()
+            })
+        });
+        std::mem::swap(&mut self.sels, &mut parked.sels);
+        std::mem::swap(&mut self.preferred_x, &mut parked.preferred_x);
+        std::mem::swap(&mut self.drag, &mut parked.drag);
+        std::mem::swap(&mut self.goto_press, &mut parked.goto_press);
+        std::mem::swap(&mut self.last_press, &mut parked.last_press);
+        std::mem::swap(&mut self.reveal, &mut parked.reveal);
+        std::mem::swap(&mut self.scroll_line, &mut parked.scroll_line);
+        std::mem::swap(&mut self.scroll_to, &mut parked.scroll_to);
+        std::mem::swap(&mut self.arrow_repeat, &mut parked.arrow_repeat);
+        std::mem::swap(&mut self.minimap_drag, &mut parked.minimap_drag);
+    }
+
+    /// Forgets the other view (the split closed or shows another file).
+    pub fn drop_view(&mut self) {
+        self.parked = None;
+    }
+
+    /// Move the bookmarks (onto line starts) and the parked view's selections through the
+    /// edits made since the last call.
     fn sync_bookmarks(&mut self, text: &str, version: u64) {
         let (log, _) = self.history.take_log();
+        if let Some(parked) = self.parked.as_mut() {
+            let len = text.len();
+            let on_char = |p: usize| {
+                let mut p = p.min(len);
+                while !text.is_char_boundary(p) {
+                    p -= 1;
+                }
+                p
+            };
+            for s in &mut parked.sels {
+                s.anchor = on_char(buffer::map_through(&log, s.anchor));
+                s.head = on_char(buffer::map_through(&log, s.head));
+            }
+        }
         if self.bookmarks.is_empty() {
             return;
         }
@@ -2420,6 +2480,34 @@ mod tests {
     use super::*;
 
     /// Runs the real widget headlessly: one frame per batch of events.
+    #[test]
+    fn a_second_view_keeps_its_own_selection_through_edits() {
+        let mut text = String::from("hello world");
+        // Main view: caret before "world".
+        let mut st = State {
+            sels: vec![Sel::caret(6)],
+            ..Default::default()
+        };
+        st.swap_view(&text, 0);
+        assert_eq!(st.sels, vec![Sel::caret(6)], "starts where the main view is");
+        st.sels = vec![Sel { anchor: 0, head: 5 }]; // split view selects "hello"
+        st.swap_view(&text, 0);
+        assert_eq!(st.sels, vec![Sel::caret(6)], "main view unchanged");
+        // The main view types at the start: the split's selection moves with its text.
+        st.replace(&mut text, 0..0, ">> ");
+        st.swap_view(&text, 1);
+        assert_eq!(st.sels, vec![Sel { anchor: 3, head: 8 }]);
+        assert_eq!(&text[3..8], "hello");
+        // Text removed under it: clamped onto what is left.
+        st.swap_view(&text, 1);
+        let all = 0..text.len();
+        st.replace(&mut text, all, "x");
+        st.swap_view(&text, 2);
+        assert!(st.sels.iter().all(|s| s.anchor <= text.len() && s.head <= text.len()));
+        st.drop_view();
+        assert!(st.parked.is_none());
+    }
+
     #[test]
     fn tabs_advance_to_the_next_tab_stop() {
         let ctx = egui::Context::default();

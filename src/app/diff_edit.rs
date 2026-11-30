@@ -437,6 +437,8 @@ impl App {
         if live.only_line_endings {
             ui.weak("Only line endings differ");
         }
+        // Ctrl+F finds in the working copy (the right pane), with the editor's find bar.
+        self.find.bar(ui, doc, false);
 
         let lang = Path::new(&path)
             .extension()
@@ -499,6 +501,7 @@ impl App {
                 highlights,
             ));
         });
+        self.find.after_editor(ui, doc);
         if let Some((line, deleted, _, _)) = out.as_ref().and_then(|o| o.gutter_click) {
             clicked_hunk = live
                 .change_marks

@@ -6,6 +6,7 @@ mod code_navigation;
 mod commit_view;
 mod delete;
 mod diff_edit;
+mod diff_find;
 mod document_save;
 mod file_history;
 mod file_open;
@@ -90,6 +91,8 @@ struct Doc {
     goto: Option<(usize, usize)>,
     /// Reveal `goto` without focusing the editor (the find bar keeps it, or the editor would also type the query).
     goto_keeps_focus: bool,
+    /// The split editor's view when it shows this document too (see `swap_view`).
+    side: Option<SideView>,
     /// Char index of the text cursor (last frame).
     cursor: usize,
     /// Other end of the selection (== cursor when nothing is selected).
@@ -212,6 +215,31 @@ impl Doc {
         self.clear_blame();
     }
 
+    /// Switches between the main editor's and the split editor's view of this document: caret,
+    /// selections, pending go-to and scroll requests. The split swaps in to draw itself and back after.
+    fn swap_view(&mut self) {
+        self.ed.swap_view(&self.text, self.version);
+        let chars = self.text.chars().count();
+        let side = self.side.get_or_insert(SideView {
+            cursor: self.cursor,
+            anchor: self.anchor,
+            goto: None,
+            goto_keeps_focus: false,
+        });
+        std::mem::swap(&mut self.cursor, &mut side.cursor);
+        std::mem::swap(&mut self.anchor, &mut side.anchor);
+        std::mem::swap(&mut self.goto, &mut side.goto);
+        std::mem::swap(&mut self.goto_keeps_focus, &mut side.goto_keeps_focus);
+        self.cursor = self.cursor.min(chars);
+        self.anchor = self.anchor.min(chars);
+    }
+
+    /// The split no longer shows this document: forget its view.
+    fn drop_view(&mut self) {
+        self.side = None;
+        self.ed.drop_view();
+    }
+
     fn clear_blame(&mut self) {
         self.blame = None;
         self.blame_version = None;
@@ -270,6 +298,8 @@ struct DiffTab {
     /// Syntax spans of side-by-side cells, per (row, left side), for `highlighted_dark`.
     highlighted: HashMap<(usize, bool), Vec<highlight::Span>>,
     highlighted_dark: bool,
+    /// Ctrl+F in the read-only views (the editable one uses the editor's find bar).
+    find: Option<diff_find::DiffFind>,
 }
 
 #[derive(Clone)]
@@ -389,8 +419,17 @@ impl DiffTab {
             live: None,
             highlighted: HashMap::new(),
             highlighted_dark: false,
+            find: None,
         }
     }
+}
+
+/// The part of a document's state that belongs to one editor view (see `Doc::swap_view`).
+struct SideView {
+    cursor: usize,
+    anchor: usize,
+    goto: Option<(usize, usize)>,
+    goto_keeps_focus: bool,
 }
 
 #[derive(Default)]
@@ -562,6 +601,11 @@ pub struct App {
     picker: Option<navigation::Picker>,
     /// Tab shown in the side editor (Open to the Side).
     split: Option<usize>,
+    /// The split editor had the keyboard focus last (rather than the main one): Find and
+    /// Go to file act on it.
+    split_focused: bool,
+    /// The split editor's own find bar.
+    split_find: find::Find,
     preview: Option<markdown_preview::Preview>,
     /// Hover info, completion, references.
     assist: assist::Assist,
@@ -700,6 +744,8 @@ impl App {
             quick_open: None,
             picker: None,
             split: None,
+            split_focused: false,
+            split_find: Default::default(),
             preview: None,
             assist: Default::default(),
             call_hierarchy: None,
@@ -1422,25 +1468,55 @@ impl App {
             .collect()
     }
 
-    /// The second editor (Open to the Side), on the right of the main one.
+    /// The second editor (Open to the Side), on the right of the main one. It can show another
+    /// file, or the same one with its own caret, selections, scroll and find bar.
     fn split_pane(&mut self, ui: &mut egui::Ui) {
         let Some(si) = self.split else { return };
         if !matches!(self.tabs.get(si), Some(Tab::File(_))) {
-            self.split = None;
+            self.close_split();
             return;
         }
+        // The same document as the main editor: draw with the split's own view of it.
+        let same = si == self.active;
         let diags = self.squiggles_for(si, ui.visuals());
         let settings = &self.settings;
         let highlights = &self.highlights;
-        let (mut close, mut goto, mut context_command, mut gutter_click) = (false, None, None, None);
+        let files: Vec<(usize, String)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match t {
+                Tab::File(d) => Some((i, d.name())),
+                _ => None,
+            })
+            .collect();
+        let dialog_open = !self.split_focused;
+        let (mut close, mut goto, mut context_command, mut gutter_click, mut pick, mut focused) = (false, None, None, None, None, false);
+        let split_find = &mut self.split_find;
         egui::Panel::right("split-pane")
             .resizable(true)
             .default_size(ui.available_width() / 2.0)
             .min_size(200.0)
             .show(ui, |ui| {
                 let Some(Tab::File(doc)) = self.tabs.get_mut(si) else { return };
+                if same {
+                    doc.swap_view();
+                }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(doc.name()).strong());
+                    egui::ComboBox::from_id_salt("split-file")
+                        .selected_text(RichText::new(doc.name()).strong())
+                        .show_ui(ui, |ui| {
+                            for (i, name) in &files {
+                                if ui.selectable_label(*i == si, name).clicked() {
+                                    pick = Some(*i);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("File shown in the split (Go to file opens here while the split has focus)");
+                    if same {
+                        ui.weak("same file, own view");
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, ic::X).on_hover_text("Close the split").clicked() {
                             close = true;
@@ -1448,21 +1524,35 @@ impl App {
                     });
                 });
                 ui.separator();
+                split_find.bar(ui, doc, dialog_open);
                 if settings.sticky_scroll
                     && let Some(scopes) = self.outline.sticky_scopes((doc.id, doc.version))
                 {
                     doc.ed.set_sticky_outline(doc.version, scopes);
                 }
-                let out = editor(ui, doc, settings, None, &diags, &[], 1, None, &[], highlights);
+                let marks: Vec<std::ops::Range<usize>> = split_find.matches(doc).map(<[_]>::to_vec).unwrap_or_default();
+                let out = editor(ui, doc, settings, None, &diags, &marks, 1, None, &[], highlights);
+                split_find.after_editor(ui, doc);
                 goto = out.goto;
                 context_command = out.context_command;
                 gutter_click = out.gutter_click;
+                focused = out.focused;
+                if same {
+                    doc.swap_view();
+                }
             });
-        if close {
-            self.split = None;
-        } else {
-            self.gutter_popup(ui, si, 1, gutter_click);
+        if focused {
+            self.split_focused = true;
         }
+        if close {
+            self.close_split();
+            return;
+        }
+        if let Some(i) = pick.filter(|&i| i != si) {
+            self.show_in_split(i);
+            return;
+        }
+        self.gutter_popup(ui, si, 1, gutter_click);
         if let Some(idx) = goto {
             // Go to definition from the side editor: make it the active one first.
             self.activate_tab(si);
@@ -1472,6 +1562,27 @@ impl App {
             self.activate_tab(si);
             self.run_command(command);
         }
+    }
+
+    /// Shows tab `i` in the split (opening the split if needed).
+    fn show_in_split(&mut self, i: usize) {
+        if let Some(old) = self.split.filter(|&old| old != i)
+            && let Some(Tab::File(doc)) = self.tabs.get_mut(old)
+        {
+            doc.drop_view();
+        }
+        self.preview = None;
+        self.split = Some(i);
+    }
+
+    fn close_split(&mut self) {
+        if let Some(si) = self.split.take()
+            && let Some(Tab::File(doc)) = self.tabs.get_mut(si)
+        {
+            doc.drop_view();
+        }
+        self.split_focused = false;
+        self.split_find = Default::default();
     }
 
     fn add_file_tab(&mut self, path: &Path, text: String, crlf: bool, encoding: Encoding) {
@@ -1494,6 +1605,7 @@ impl App {
             lang,
             goto: None,
             goto_keeps_focus: false,
+            side: None,
             cursor: 0,
             anchor: 0,
             ed: Default::default(),
@@ -3034,6 +3146,8 @@ impl App {
         if let Some(i) = selected {
             self.unfocus_pending_opens();
             self.activate_tab(i);
+            // A tab picked in the strip is the main editor's: files opened next go there too.
+            self.split_focused = false;
         }
         if let Some(i) = close {
             self.close_tab(i, false);
@@ -3045,10 +3159,7 @@ impl App {
             Some(TabMenu::CloseAll) => self.run_command(Command::CloseAllTabs),
             Some(TabMenu::Copy(text)) => ui.ctx().copy_text(text),
             Some(TabMenu::Format(i)) => self.format_document(i),
-            Some(TabMenu::Split(i)) => {
-                self.preview = None;
-                self.split = Some(i);
-            }
+            Some(TabMenu::Split(i)) => self.show_in_split(i),
             Some(TabMenu::History(path)) => self.open_file_history(&path, None),
             Some(TabMenu::SelectForCompare(path)) => self.select_for_compare(path),
             Some(TabMenu::Compare(path)) => self.compare_with_selected(path),
@@ -3211,7 +3322,8 @@ impl App {
                         || self.c_flags.is_open()
                         || self.goto_line.is_some()
                         || rename_open;
-                    self.find.bar(ui, doc, dialog_open);
+                    // While the split has focus, its own find bar takes F3 / Enter / Esc.
+                    self.find.bar(ui, doc, dialog_open || (self.split.is_some() && self.split_focused));
                     disk_action = disk_changed_bar(ui, doc);
                     view_memory = hex_view::firmware_bar(ui, doc);
                     let fresh = match active_vcs {
@@ -3244,6 +3356,9 @@ impl App {
                     if let Some(idx) = out.goto {
                         goto_at = Some(idx);
                     }
+                    if out.focused {
+                        self.split_focused = false;
+                    }
                     editor_out = Some(out);
                     self.find.after_editor(ui, doc);
                 }
@@ -3266,6 +3381,31 @@ impl App {
                         }
                         diff_navigation(ui, d);
                     });
+                    // Ctrl+F: find in the comparison.
+                    let mut inline_jump = None;
+                    if let Some(find) = d.find.as_mut() {
+                        if d.inline {
+                            find.update(true, d.lines.iter().map(|l| (None, Some(l.as_str()))));
+                        } else {
+                            find.update(
+                                false,
+                                d.sbs
+                                    .rows
+                                    .iter()
+                                    .map(|r| (r.left.as_ref().map(|s| s.text.as_str()), r.right.as_ref().map(|s| s.text.as_str()))),
+                            );
+                        }
+                        let (close, show) = find.bar(ui, d.top_row);
+                        if close {
+                            d.find = None;
+                        } else if let Some(row) = show {
+                            if d.inline {
+                                inline_jump = Some(row);
+                            } else {
+                                d.jump = Some(row);
+                            }
+                        }
+                    }
                     if !immutable && ignore_eol != self.settings.diff_ignore_eol {
                         self.run_command(Command::ToggleSetting(Setting::DiffIgnoreEol));
                     } else if d.hunks_stale || d.ignore_eol != ignore_eol {
@@ -3274,7 +3414,7 @@ impl App {
                         ui.add_space(20.0);
                         ui.vertical_centered(|ui| ui.weak("Only line endings differ"));
                     } else if d.inline {
-                        diff_view(ui, &d.lines, "diff");
+                        diff_view(ui, &d.lines, "diff", d.find.as_ref(), inline_jump);
                     } else {
                         diff_hunk = side_by_side_view(ui, d, self.settings.themes.active(ui.visuals().dark_mode), self.bg_task.is_some());
                     }
@@ -4067,7 +4207,9 @@ fn editor(
     let id = ui.make_persistent_id(("editor", doc.id, pane));
     // A pending selection from elsewhere (search hit, go to definition): char range.
     // The main pane (0) takes it, so a file open in both panes jumps once.
-    if pane == 0
+    // The live diff's working-copy pane (3) is the only one shown while it is active; the split
+    // (1) draws a file the main editor doesn't show, or its own view of the same one.
+    if (pane == 0 || pane == 1 || pane == 3)
         && let Some((a, b)) = doc.goto.take()
     {
         let ix = doc.ed.index(&doc.text, doc.version);
@@ -4292,7 +4434,7 @@ pub(super) struct EditorOut {
     top_line: f32,
 }
 
-fn diff_view(ui: &mut egui::Ui, lines: &[String], id: &str) {
+fn diff_view(ui: &mut egui::Ui, lines: &[String], id: &str, find: Option<&diff_find::DiffFind>, jump: Option<usize>) {
     let dark = ui.visuals().dark_mode;
     let (add, del, hunk) = if dark {
         (
@@ -4309,24 +4451,37 @@ fn diff_view(ui: &mut egui::Ui, lines: &[String], id: &str) {
     };
     let font = fonts::editor_font(ui.style());
     let row_h = ui.fonts_mut(|f| f.row_height(&font));
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, lines.len(), |ui, range| {
-            for line in &lines[range] {
-                let mut t = RichText::new(line).font(font.clone());
-                if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("commit ") {
-                    t = t.strong();
-                } else if line.starts_with('+') {
-                    t = t.color(add);
-                } else if line.starts_with('-') {
-                    t = t.color(del);
-                } else if line.starts_with("@@") {
-                    t = t.color(hunk);
-                }
-                ui.add(egui::Label::new(t).extend());
+    let mut area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]);
+    if let Some(row) = jump {
+        area = area.vertical_scroll_offset(row.saturating_sub(3) as f32 * (row_h + ui.spacing().item_spacing.y));
+    }
+    area.show_rows(ui, row_h, lines.len(), |ui, range| {
+        let first = range.start;
+        for (offset, line) in lines[range].iter().enumerate() {
+            let row = first + offset;
+            let mut t = RichText::new(line).font(font.clone());
+            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("commit ") {
+                t = t.strong();
+            } else if line.starts_with('+') {
+                t = t.color(add);
+            } else if line.starts_with('-') {
+                t = t.color(del);
+            } else if line.starts_with("@@") {
+                t = t.color(hunk);
             }
-        });
+            let label = ui.add(egui::Label::new(t).extend());
+            if let Some(find) = find {
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(line.clone(), font.clone(), Color32::WHITE));
+                diff_find::paint_hits(
+                    &ui.painter_at(ui.clip_rect()),
+                    &galley,
+                    label.rect.min,
+                    label.rect.y_range(),
+                    find.on(row, false),
+                );
+            }
+        }
+    });
 }
 
 /// The language key for a path: its extension, or the file name (Makefile, Dockerfile, …).
@@ -4681,6 +4836,9 @@ fn side_by_side_view(ui: &mut egui::Ui, d: &mut DiffTab, palette: &crate::theme:
                     let x0 = galley.pos_from_cursor(CCursor::new(r.start)).min.x;
                     let x1 = galley.pos_from_cursor(CCursor::new(r.end)).min.x;
                     painter.rect_filled(egui::Rect::from_x_y_ranges(origin.x + x0..=origin.x + x1, half.y_range()), 2.0, hl);
+                }
+                if let Some(find) = &d.find {
+                    diff_find::paint_hits(&painter, &galley, origin, half.y_range(), find.on(index, is_left));
                 }
                 painter.galley(origin, galley, ui.visuals().text_color());
             }

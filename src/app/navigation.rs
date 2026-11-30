@@ -382,10 +382,11 @@ impl App {
                 if self.preview.take().is_some() {
                     return;
                 }
-                self.split = match self.split {
-                    Some(_) => None,
-                    None => matches!(self.tabs.get(self.active), Some(Tab::File(_))).then_some(self.active),
-                };
+                if self.split.is_some() {
+                    self.close_split();
+                } else if matches!(self.tabs.get(self.active), Some(Tab::File(_))) {
+                    self.show_in_split(self.active);
+                }
             }
             Command::CloseTab => self.close_tab(self.active, false),
             Command::CloseAllTabs => self.close_tabs((0..self.tabs.len()).collect(), false),

@@ -32,6 +32,8 @@ pub(super) struct OpenJob {
     pub(super) path: PathBuf,
     target: Target,
     focus: bool,
+    /// Show it in the split editor (it had the focus when the file was asked for).
+    into_split: bool,
     rx: Option<Receiver<Result<Opened, String>>>,
 }
 
@@ -132,6 +134,20 @@ impl App {
             Tab::Hex(v) => v.is_file(&path),
             _ => false,
         }) {
+            // The split had the focus: show the file there (in its own view if the main editor
+            // shows it too).
+            if self.split.is_some() && self.split_focused && matches!(self.tabs[i], Tab::File(_)) {
+                self.show_in_split(i);
+                let same = i == self.active;
+                if same && let Tab::File(doc) = &mut self.tabs[i] {
+                    doc.swap_view();
+                }
+                target.select(&mut self.tabs[i]);
+                if same && let Tab::File(doc) = &mut self.tabs[i] {
+                    doc.swap_view();
+                }
+                return;
+            }
             self.activate_tab(i);
             target.select(&mut self.tabs[i]);
             return;
@@ -173,6 +189,7 @@ impl App {
             path,
             target,
             focus: true,
+            into_split: self.split.is_some() && self.split_focused,
             rx: Some(rx),
         });
     }
@@ -274,7 +291,10 @@ impl App {
                 None => continue,
             }
             job.target.select(&mut self.tabs[index]);
-            if job.focus {
+            if job.into_split && job.focus {
+                self.show_in_split(index);
+                self.record_tab_recent(index);
+            } else if job.focus {
                 self.activate_tab(index);
             } else {
                 self.record_tab_recent(index);

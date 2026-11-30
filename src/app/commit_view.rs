@@ -279,7 +279,7 @@ impl CommitView {
                 Ok(diff) => {
                     ui.push_id(key, |ui| {
                         if self.inline {
-                            diff_view(ui, &diff.lines, "commit_patch");
+                            diff_view(ui, &diff.lines, "commit_patch", None, None);
                         } else {
                             side_by_side_view(ui, diff, palette, false);
                         }

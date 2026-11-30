@@ -478,8 +478,11 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     fn fixture() -> (App, egui::Context, PathBuf, std::thread::JoinHandle<()>) {
+        // Tests run in parallel: the clock alone can give two fixtures the same name.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("edittr-save-{}-{unique}", std::process::id()));
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("edittr-save-{}-{unique}-{n}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(".editorconfig"), "root=true\n").unwrap();
         let ctx = egui::Context::default();

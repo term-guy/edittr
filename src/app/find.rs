@@ -42,15 +42,38 @@ pub(super) struct Find {
 
 impl App {
     pub(super) fn show_find(&mut self, replacing: bool) {
-        let Some(Tab::File(doc)) = self.tabs.get(self.active) else { return };
-        let find = &mut self.find;
-        if let Some(text) = doc.selected_text() {
-            find.opts.query = if find.opts.regex { regex::escape(&text) } else { text };
+        // A read-only comparison has its own find bar; the editable one finds in its working copy.
+        if let Some(Tab::Diff(d)) = self.tabs.get_mut(self.active)
+            && !(d.live.is_some() && !d.inline)
+        {
+            match d.find.as_mut() {
+                Some(find) => find.focus = true,
+                None => d.find = Some(super::diff_find::DiffFind::open()),
+            }
+            return;
         }
-        find.open = true;
-        find.replacing = replacing;
-        find.focus_query = true;
-        find.reveal_from = Some((doc.id, doc.cursor.min(doc.anchor)));
+        // The split editor has its own find bar, for its own view of the file.
+        if let Some(si) = self.split.filter(|_| self.split_focused) {
+            let same = si == self.active;
+            let Some(Tab::File(doc)) = self.tabs.get_mut(si) else { return };
+            if same {
+                doc.swap_view();
+            }
+            self.split_find.open_for(doc, replacing);
+            if same {
+                doc.swap_view();
+            }
+            return;
+        }
+        let doc_tab = if self.is_live_diff(self.active) {
+            self.live_diff_doc(self.active)
+        } else {
+            Some(self.active)
+        };
+        let Some(Tab::File(doc)) = doc_tab.and_then(|i| self.tabs.get(i)) else {
+            return;
+        };
+        self.find.open_for(doc, replacing);
     }
 
     pub(super) fn poll_find_edit(&mut self) {
@@ -86,6 +109,17 @@ impl App {
 }
 
 impl Find {
+    /// Opens the bar on `doc` (with its selection as the query).
+    pub(super) fn open_for(&mut self, doc: &Doc, replacing: bool) {
+        if let Some(text) = doc.selected_text() {
+            self.opts.query = if self.opts.regex { regex::escape(&text) } else { text };
+        }
+        self.open = true;
+        self.replacing = replacing;
+        self.focus_query = true;
+        self.reveal_from = Some((doc.id, doc.cursor.min(doc.anchor)));
+    }
+
     #[cfg(feature = "tour")]
     pub(super) fn close_for_tour(&mut self) {
         self.open = false;
@@ -97,7 +131,7 @@ impl Find {
         self.replacement = "track".into();
     }
 
-    fn matches(&self, doc: &Doc) -> Option<&[Range<usize>]> {
+    pub(super) fn matches(&self, doc: &Doc) -> Option<&[Range<usize>]> {
         let (target, result) = self.cache.as_ref()?;
         (self.open && target.is_current(doc, &self.opts)).then_some(result.as_ref().ok()?.as_slice())
     }
