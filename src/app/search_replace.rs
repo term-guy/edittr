@@ -247,7 +247,8 @@ fn prepare(request: Request, vcs: Option<Vcs>, mut open: HashMap<String, (PathBu
             continue;
         }
         let path = request.root.join(&rel);
-        let build_edit = |text| replace::project_edit(text, &re, &request.opts, &request.replacement);
+        let lang = search::lang_of(&rel);
+        let build_edit = |text| replace::project_edit(text, &re, &request.opts, &request.replacement, &lang);
         if let Some((path, id, version, text)) = open.remove(&rel) {
             if let Some(edit) = build_edit(&text) {
                 occurrences += edit.count;
@@ -257,7 +258,7 @@ fn prepare(request: Request, vcs: Option<Vcs>, mut open: HashMap<String, (PathBu
             && let Some(bytes) = search::read_searchable(&path)
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
-            let count = replace::project_count(text, &re, &request.opts);
+            let count = replace::project_count(text, &re, &request.opts, &lang);
             if count != 0 {
                 occurrences += count;
                 disk.push(DiskEdit {
@@ -290,7 +291,8 @@ fn write_replacements(request: &Request, re: &Regex, disk: Vec<DiskEdit>, mut ou
         let result = (|| {
             let original = read_unchanged(&request.root, &item)?;
             let text = std::str::from_utf8(&original).map_err(io::Error::other)?;
-            if let Some(edit) = replace::project_edit(text, re, &request.opts, &request.replacement)
+            let lang = search::lang_of(&item.path.to_string_lossy());
+            if let Some(edit) = replace::project_edit(text, re, &request.opts, &request.replacement, &lang)
                 && edit.text != text
             {
                 write_atomic(&request.root, &item, &edit.text)?;

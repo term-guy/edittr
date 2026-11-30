@@ -42,6 +42,9 @@ pub(super) struct LiveDiff {
     tops: (f32, f32),
     /// Put the caret on the first change when the view is first drawn.
     pub(super) first_change: bool,
+    /// The pane told to follow the other one last frame (true = left). It lands where it
+    /// can (clamped at the end of a shorter side), which is not the user scrolling it.
+    following: Option<bool>,
 }
 
 impl LiveDiff {
@@ -64,6 +67,7 @@ impl LiveDiff {
             only_line_endings: false,
             tops: (0.0, 0.0),
             first_change: false,
+            following: None,
         }
     }
 
@@ -140,6 +144,33 @@ impl LiveDiff {
     pub(super) fn keep_scroll_from(&mut self, previous: &Self) {
         self.tops = previous.tops;
         self.base_state.scroll_to_line(self.tops.0);
+        self.following = Some(true);
+    }
+
+    /// Keeps the panes lined up, given their top lines this frame: whichever one the user
+    /// scrolled leads. Returns the pane to scroll (true = left) and the line to put at its top.
+    fn sync(&mut self, left_top: f32, right_top: f32) -> Option<(bool, f32)> {
+        // A pane that followed last frame may stop short of the line it was sent to (the
+        // other side runs out of lines); taking that as a user scroll would pull the leading
+        // pane back, so the scroll got stuck.
+        match self.following.take() {
+            Some(true) => self.tops.0 = left_top,
+            Some(false) => self.tops.1 = right_top,
+            None => {}
+        }
+        if (right_top - self.tops.1).abs() > 0.01 {
+            let line = self.map(right_top, true);
+            self.tops = (line, right_top);
+            self.following = Some(true);
+            Some((true, line))
+        } else if (left_top - self.tops.0).abs() > 0.01 {
+            let line = self.map(left_top, false);
+            self.tops = (left_top, line);
+            self.following = Some(false);
+            Some((false, line))
+        } else {
+            None
+        }
     }
 
     /// The line on the other side matching `line` (fractional) on this side.
@@ -330,6 +361,28 @@ impl App {
             return None;
         };
         let live = d.live.as_mut().unwrap();
+        // The file changed on disk: with nothing unsaved, show it right away (the file tab
+        // would otherwise hold it back until the user picks Reload there).
+        let mut disk_action = None;
+        if doc.disk.is_some() {
+            if doc.dirty() {
+                disk_action = super::disk_changed_bar(ui, doc);
+            } else {
+                disk_action = Some(super::DiskAction::Reload);
+            }
+        }
+        if disk_action == Some(super::DiskAction::Reload)
+            && let Some(new) = doc.disk.take()
+        {
+            doc.reload(new);
+            // Keep the caret where it was (clamped), without jumping the view to it.
+            if let Some((a, b)) = doc.goto.take() {
+                let ix = doc.ed.index(&doc.text, doc.version);
+                let (a, b) = (ix.char_to_byte(&doc.text, a), ix.char_to_byte(&doc.text, b));
+                doc.ed.select_in_place(a..b);
+            }
+            disk_action = None;
+        }
         if let Some(disk) = disk
             && (open_doc.is_none() || (disk.crlf == doc.crlf && disk.text == doc.text))
         {
@@ -454,12 +507,10 @@ impl App {
         }
         // Keep the panes lined up: whichever one the user scrolled leads.
         let right_top = out.as_ref().map_or(live.tops.1, |o| o.top_line);
-        if (right_top - live.tops.1).abs() > 0.01 {
-            live.base_state.scroll_to_line(live.map(right_top, true));
-            live.tops = (live.map(right_top, true), right_top);
-        } else if (left_top - live.tops.0).abs() > 0.01 {
-            doc.ed.scroll_to_line(live.map(left_top, false));
-            live.tops = (left_top, live.map(left_top, false));
+        match live.sync(left_top, right_top) {
+            Some((true, line)) => live.base_state.scroll_to_line(line),
+            Some((false, line)) => doc.ed.scroll_to_line(line),
+            None => {}
         }
         if live.tops.0 != left_top || live.tops.1 != right_top {
             ui.ctx().request_repaint();
@@ -467,6 +518,9 @@ impl App {
         let goto = out.and_then(|o| o.goto);
         if ignore_eol != settings.diff_ignore_eol {
             self.run_command(Command::ToggleSetting(Setting::DiffIgnoreEol));
+        }
+        if let Some(action) = disk_action {
+            self.disk_changed(file, action);
         }
         // Ctrl/Cmd+click in the working copy: go to the definition, from the file's own
         // tab (the jump and Go back work as in the normal editor).
@@ -521,5 +575,22 @@ mod tests {
         assert_eq!(live.map(2.0, false), 3.0);
         assert_eq!(live.map(4.0, false), 6.0);
         assert_eq!(live.blocks(), vec![1, 5]);
+    }
+
+    #[test]
+    fn follower_stopping_short_does_not_pull_the_leader_back() {
+        // 50 lines added at the end: the base pane can't scroll as far as the working copy.
+        let base: String = (0..100).map(|i| format!("{i}\n")).collect();
+        let mut live = LiveDiff::new(base.clone(), None);
+        live.update_ops(&(base + &"new\n".repeat(50)), false);
+        // The user scrolls the right pane to line 120; the left is sent to line 100.
+        assert_eq!(live.sync(0.0, 120.0), Some((true, 100.0)));
+        // The left stops at 80 (its end): the right stays where the user put it.
+        assert_eq!(live.sync(80.0, 120.0), None);
+        // And keeps scrolling.
+        assert_eq!(live.sync(80.0, 125.0), Some((true, 100.0)));
+        // A real scroll of the left pane still leads.
+        assert_eq!(live.sync(80.0, 125.0), None);
+        assert_eq!(live.sync(40.0, 125.0), Some((false, 40.0)));
     }
 }

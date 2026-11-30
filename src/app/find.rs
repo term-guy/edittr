@@ -180,7 +180,8 @@ impl Find {
             let changed = query.response.changed()
                 | toggle_option(ui, &mut self.opts.match_case, "Aa", "Match case")
                 | toggle_option(ui, &mut self.opts.whole_word, "ab", "Match whole word")
-                | toggle_option(ui, &mut self.opts.regex, ".*", "Use regular expression");
+                | toggle_option(ui, &mut self.opts.regex, ".*", "Use regular expression")
+                | toggle_option(ui, &mut self.opts.skip_comments, "//", super::SKIP_COMMENTS_TIP);
             if changed {
                 self.reveal_from = Some((doc.id, doc.cursor.min(doc.anchor)));
             }
@@ -282,13 +283,13 @@ impl Find {
             opts: self.opts.clone(),
         };
         if !self.opts.query.is_empty() && replace::needs_background(&doc.text) {
-            let text = doc.text.clone();
+            let (text, lang) = (doc.text.clone(), doc.lang.clone());
             self.match_rx = Some(background(ctx, move || {
-                let matches = replace::find(&text, &target.opts);
+                let matches = replace::find(&text, &target.opts, &lang);
                 (target, matches)
             }));
         } else {
-            let matches = replace::find(&doc.text, &target.opts);
+            let matches = replace::find(&doc.text, &target.opts, &doc.lang);
             self.update_cache(doc, (target, matches));
         }
     }
@@ -340,13 +341,13 @@ impl Find {
                 version: doc.version,
                 opts: self.opts.clone(),
             };
-            let (text, replacement) = (doc.text.clone(), self.replacement.clone());
+            let (text, replacement, lang) = (doc.text.clone(), self.replacement.clone(), doc.lang.clone());
             self.edit_rx = Some(background(ctx, move || {
-                let result = replace::document_edit(&text, &target.opts, &replacement, index);
+                let result = replace::document_edit(&text, &target.opts, &replacement, index, &lang);
                 (target, result)
             }));
         } else {
-            let result = replace::document_edit(&doc.text, &self.opts, &self.replacement, index);
+            let result = replace::document_edit(&doc.text, &self.opts, &self.replacement, index, &doc.lang);
             if let Ok(Some(edit)) = result {
                 self.reveal_from = edit.next.map(|pos| (doc.id, pos));
                 apply_text(doc, edit.text, edit.char_len);

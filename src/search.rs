@@ -23,6 +23,8 @@ pub struct Options {
     pub match_case: bool,
     pub whole_word: bool,
     pub regex: bool,
+    /// Skip matches that start inside a comment (languages `comments` knows).
+    pub skip_comments: bool,
     /// Comma-separated globs, e.g. "*.c, *.h" or "src/**". Empty: every file.
     pub include: String,
     /// Comma-separated globs of files or folders to skip, e.g. "*.min.js, vendor".
@@ -124,6 +126,24 @@ pub enum Msg {
     Error(String),
 }
 
+/// The comments of `text` (a file of language `lang`) when the search skips them, else none.
+pub fn skipped(opts: &Options, lang: &str, text: &str) -> Vec<Range<usize>> {
+    if opts.skip_comments {
+        crate::comments::ranges(text, lang)
+    } else {
+        Vec::new()
+    }
+}
+
+/// A file's language for [`skipped`]: its extension, or its name when it has none.
+pub fn lang_of(rel: &str) -> String {
+    let path = Path::new(rel);
+    path.extension()
+        .or_else(|| path.file_name())
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 pub fn build_regex(opts: &Options) -> Result<Regex, String> {
     let mut pat = if opts.regex {
         opts.query.clone()
@@ -190,7 +210,8 @@ pub fn spawn(
             }
             searched += 1;
             if total < MAX_HITS && (!literal || re.is_match(&text)) {
-                let hits = search_text(&re, &text, MAX_HITS_PER_FILE);
+                let skip = skipped(&opts, &lang_of(&rel), &text);
+                let hits = search_text(&re, &text, MAX_HITS_PER_FILE, &skip);
                 if !hits.is_empty() && !send(rel, hits, &mut total) {
                     return;
                 }
@@ -207,7 +228,7 @@ pub fn spawn(
         std::thread::scope(|s| {
             for _ in 0..threads {
                 let wtx = wtx.clone();
-                let (files, next, stop, cancel, re, base) = (&files, &next, &stop, &cancel, &re, &base);
+                let (files, next, stop, cancel, re, base, opts) = (&files, &next, &stop, &cancel, &re, &base, &opts);
                 s.spawn(move || {
                     loop {
                         if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
@@ -215,7 +236,7 @@ pub fn spawn(
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(rel) = files.get(i) else { return };
-                        let result = search_file(&base.join(rel), re, literal);
+                        let result = search_file(&base.join(rel), re, literal, opts, rel);
                         if wtx.send((i, result)).is_err() {
                             return;
                         }
@@ -261,7 +282,7 @@ pub fn spawn(
 
 /// `None`: skipped (unreadable, too big or binary). Opens the file once: on Windows
 /// every open is expensive (antivirus filters), so no separate metadata call.
-fn search_file(path: &Path, re: &Regex, literal: bool) -> Option<Vec<Hit>> {
+fn search_file(path: &Path, re: &Regex, literal: bool, opts: &Options, rel: &str) -> Option<Vec<Hit>> {
     let bytes = read_searchable(path)?;
     let text = String::from_utf8_lossy(&bytes);
     // Literal searches can reject nonmatching files in one pass. Regexes may
@@ -269,7 +290,8 @@ fn search_file(path: &Path, re: &Regex, literal: bool) -> Option<Vec<Hit>> {
     if literal && !re.is_match(&text) {
         return Some(Vec::new());
     }
-    Some(search_text(re, &text, MAX_HITS_PER_FILE))
+    let skip = skipped(opts, &lang_of(rel), &text);
+    Some(search_text(re, &text, MAX_HITS_PER_FILE, &skip))
 }
 
 pub fn read_searchable(path: &Path) -> Option<Vec<u8>> {
@@ -291,12 +313,16 @@ pub fn line_body(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn search_text(re: &Regex, text: &str, limit: usize) -> Vec<Hit> {
+/// `skip`: byte ranges of `text` (sorted) where a match may not start, e.g. comments.
+fn search_text(re: &Regex, text: &str, limit: usize, skip: &[Range<usize>]) -> Vec<Hit> {
     let mut hits = Vec::new();
-    for (line_no, line) in text.split_inclusive('\n').enumerate() {
-        let line = line_body(line);
+    let mut offset = 0;
+    for (line_no, full) in text.split_inclusive('\n').enumerate() {
+        let line = line_body(full);
+        let start = offset;
+        offset += full.len();
         for m in re.find_iter(line) {
-            if m.start() == m.end() {
+            if m.start() == m.end() || crate::comments::contains(skip, start + m.start()) {
                 continue;
             }
             hits.push(make_hit(line_no, line, m.range()));
@@ -354,7 +380,7 @@ mod tests {
     #[test]
     fn finds_case_insensitive_by_default() {
         let re = build_regex(&opts("foo")).unwrap();
-        let hits = search_text(&re, "a\n  let FOO = foo;\r\n", 100);
+        let hits = search_text(&re, "a\n  let FOO = foo;\r\n", 100, &[]);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].line, 1);
         assert_eq!(hits[0].cols, 6..9);
@@ -368,13 +394,13 @@ mod tests {
         o.whole_word = true;
         o.match_case = true;
         let re = build_regex(&o).unwrap();
-        assert_eq!(search_text(&re, "foo food Foo", 100).len(), 1);
+        assert_eq!(search_text(&re, "foo food Foo", 100, &[]).len(), 1);
     }
 
     #[test]
     fn literal_mode_escapes_regex_chars() {
         let re = build_regex(&opts("a.b(")).unwrap();
-        assert_eq!(search_text(&re, "a.b( axb(", 100).len(), 1);
+        assert_eq!(search_text(&re, "a.b( axb(", 100, &[]).len(), 1);
         let mut o = opts("(");
         o.regex = true;
         assert!(build_regex(&o).is_err());
@@ -387,7 +413,7 @@ mod tests {
         let re = build_regex(&o).unwrap();
         let text = "hello\r\nworld\r\nx world";
         assert!(re.is_match(text));
-        let hits = search_text(&re, text, 10);
+        let hits = search_text(&re, text, 10, &[]);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line, 1);
     }
@@ -426,7 +452,7 @@ mod tests {
     fn long_lines_get_trimmed_with_unicode() {
         let line = format!("{}needle", "é".repeat(100));
         let re = build_regex(&opts("needle")).unwrap();
-        let h = &search_text(&re, &line, 10)[0];
+        let h = &search_text(&re, &line, 10, &[])[0];
         assert!(h.snippet.starts_with('…'));
         assert_eq!(&h.snippet[h.highlight.clone()], "needle");
         assert_eq!(h.cols, 100..106);

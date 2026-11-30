@@ -305,6 +305,12 @@ impl State {
         self.preferred_x = None;
         self.history.seal();
     }
+
+    /// Like `select`, without scrolling to it.
+    pub fn select_in_place(&mut self, range: Range<usize>) {
+        self.select(range);
+        self.reveal = None;
+    }
 }
 
 /// Word wrap: display rows per line for one wrap width and font, and the line texts
@@ -438,6 +444,7 @@ fn line_job(
     font: &egui::FontId,
     palette: &Palette,
     brackets: Option<Brackets>,
+    tab_cols: usize,
 ) -> LayoutJob {
     let color = palette.color(Part::Foreground);
     let range = ix.line_range(text, l);
@@ -458,6 +465,30 @@ fn line_job(
             }
         }
     }
+    // Tabs advance to the next tab stop (a multiple of `tab_cols` columns), as in other
+    // editors. The font draws every tab `tab_cols` wide, so a tab that stops sooner is laid
+    // out at a smaller size: its width shrinks while chars and their positions stay one to one.
+    let tab_cols = tab_cols.max(1);
+    let mut col = 0usize;
+    let mut append = |job: &mut LayoutJob, s: &str, fmt: &egui::TextFormat| {
+        let mut rest = s;
+        while let Some(i) = rest.find('\t') {
+            if i > 0 {
+                job.append(&rest[..i], 0.0, fmt.clone());
+                col += rest[..i].chars().count();
+            }
+            let width = tab_cols - col % tab_cols;
+            let mut tab = fmt.clone();
+            tab.font_id.size *= width as f32 / tab_cols as f32;
+            job.append("\t", 0.0, tab);
+            col += width;
+            rest = &rest[i + 1..];
+        }
+        if !rest.is_empty() {
+            job.append(rest, 0.0, fmt.clone());
+            col += rest.chars().count();
+        }
+    };
     let mut next = 0;
     let mut push = |job: &mut LayoutJob, from: usize, to: usize, fmt: egui::TextFormat| {
         let mut a = from;
@@ -468,14 +499,14 @@ fn line_job(
             match overrides.get(next) {
                 Some(&(at, c)) if at < to => {
                     if at > a {
-                        job.append(&line[a..at], 0.0, fmt.clone());
+                        append(job, &line[a..at], &fmt);
                     }
-                    job.append(&line[at..at + 1], 0.0, egui::TextFormat { color: c, ..fmt.clone() });
+                    append(job, &line[at..at + 1], &egui::TextFormat { color: c, ..fmt.clone() });
                     a = at + 1;
                     next += 1;
                 }
                 _ => {
-                    job.append(&line[a..to], 0.0, fmt.clone());
+                    append(job, &line[a..to], &fmt);
                     a = to;
                 }
             }
@@ -517,6 +548,16 @@ fn line_job(
     job
 }
 
+/// Columns from one tab stop to the next: the font draws a tab this many spaces wide (tab size setting).
+fn tab_cols(fonts: &mut egui::epaint::FontsView<'_>, font: &egui::FontId) -> usize {
+    let space = fonts.glyph_width(font, ' ');
+    if space > 0.0 {
+        (fonts.glyph_width(font, '\t') / space).round() as usize
+    } else {
+        4
+    }
+}
+
 /// Lays out lines on demand (egui caches galleys between frames).
 struct Lines<'a> {
     ui: &'a egui::Ui,
@@ -553,7 +594,18 @@ impl Lines<'_> {
             _ => None,
         };
         let semantic = self.semantic.get(l).map_or(&[][..], Vec::as_slice);
-        let mut job = line_job(self.text, self.ix, l, self.spans, semantic, &self.font, self.palette, brackets);
+        let tab_cols = self.ui.fonts_mut(|f| tab_cols(f, &self.font));
+        let mut job = line_job(
+            self.text,
+            self.ix,
+            l,
+            self.spans,
+            semantic,
+            &self.font,
+            self.palette,
+            brackets,
+            tab_cols,
+        );
         job.wrap.max_width = wrap;
         // The layout cache hashes TextFormat, so palette changes invalidate affected galleys
         // while syntax and semantic token ranges remain reusable.
@@ -890,7 +942,7 @@ pub fn show(
         let over_sticky = sticky.as_ref().is_some_and(|overlay| overlay.contains_pointer(ui));
         if opts.navigation_menu && (!over_sticky || resp.context_menu_opened()) {
             // Don't drop a command the pinned lines' menu gave this frame (its menu can open below them).
-            if let Some(command) = navigation_menu::show(&resp, st, &lines, &lay, *version, extras.highlights) {
+            if let Some(command) = navigation_menu::show(&resp, st, &lines, &lay, *version, extras.highlights, clip.min.x) {
                 out.context_command = Some(command);
             }
         }
@@ -2369,6 +2421,34 @@ mod tests {
 
     /// Runs the real widget headlessly: one frame per batch of events.
     #[test]
+    fn tabs_advance_to_the_next_tab_stop() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let palette = Palette::defaults(true);
+            let cols = ui.fonts_mut(|f| tab_cols(f, &font));
+            assert_eq!(cols, 4);
+            let x_of_last = |text: &str| {
+                let ix = LineIndex::new(text);
+                let g = ui.fonts_mut(|f| f.layout_job(line_job(text, &ix, 0, None, &[], &font, &palette, None, cols)));
+                g.pos_from_cursor(CCursor::new(text.chars().count() - 1)).min.x
+            };
+            // Lined up with the same text indented by spaces to the tab stop.
+            for (tabs, spaces) in [
+                ("\tx", "    x"),
+                ("a\tx", "a   x"),
+                ("abc\tx", "abc x"),
+                ("abcd\tx", "abcd    x"),
+                ("ab\t\tx", "ab      x"),
+            ] {
+                let (a, b) = (x_of_last(tabs), x_of_last(spaces));
+                assert!((a - b).abs() < 1.0, "{tabs:?}: x {a}, spaces {b}");
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn palette_changes_invalidate_only_affected_galleys() {
         let ctx = egui::Context::default();
         let text = "// sample\ncall(MAX);";
@@ -2381,7 +2461,7 @@ mod tests {
         let mut output = ctx.run_ui(Default::default(), |ui| {
             let font = egui::TextStyle::Monospace.resolve(ui.style());
             let galley = |palette: &Palette, line, semantic| {
-                let job = line_job(text, &ix, line, Some(spans), semantic, &font, palette, None);
+                let job = line_job(text, &ix, line, Some(spans), semantic, &font, palette, None, 4);
                 ui.fonts_mut(|fonts| fonts.layout_job(job))
             };
             let before = galley(&palette, 0, &[]);

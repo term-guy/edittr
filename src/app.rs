@@ -1948,12 +1948,14 @@ impl App {
         let rel = workspace::relative_path(root, &doc.path);
         let found = rel.is_some_and(|rel| st.results.iter().any(|f| f.rel == rel));
         let marks: Vec<std::ops::Range<usize>> = match (found, search::build_regex(&st.searched)) {
-            (true, Ok(re)) => re
-                .find_iter(&doc.text)
-                .filter(|m| !m.is_empty())
-                .take(10_000)
-                .map(|m| m.range())
-                .collect(),
+            (true, Ok(re)) => {
+                let skip = search::skipped(&st.searched, &doc.lang, &doc.text);
+                re.find_iter(&doc.text)
+                    .filter(|m| !m.is_empty() && !crate::comments::contains(&skip, m.start()))
+                    .take(10_000)
+                    .map(|m| m.range())
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let marks = Arc::new(marks);
@@ -2070,6 +2072,7 @@ impl App {
             toggle(ui, &mut st.opts.match_case, "Aa", "Match case");
             toggle(ui, &mut st.opts.whole_word, "ab", "Match whole word");
             toggle(ui, &mut st.opts.regex, ".*", "Use regular expression");
+            toggle(ui, &mut st.opts.skip_comments, "//", SKIP_COMMENTS_TIP);
             let filtered = !st.opts.include.trim().is_empty() || !st.opts.exclude.trim().is_empty();
             let label = if filtered && !st.show_filters { "...*" } else { "..." };
             toggle(ui, &mut st.show_filters, label, "Files to include / exclude");
@@ -2935,6 +2938,8 @@ impl App {
         let mut menu: Option<TabMenu> = None;
         #[cfg(feature = "tour")]
         let mut tab_rects = Vec::new();
+        // The mouse wheel scrolls the tabs sideways (no Shift needed): the strip only scrolls that way.
+        let wheel_sideways = std::mem::replace(&mut ui.style_mut().always_scroll_the_only_direction, true);
         egui::ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, tab) in self.tabs.iter().enumerate() {
@@ -3009,6 +3014,7 @@ impl App {
                 }
             });
         });
+        ui.style_mut().always_scroll_the_only_direction = wheel_sideways;
         #[cfg(feature = "tour")]
         if let Some(t) = &mut self.tour {
             t.tab_rects = tab_rects;
@@ -3600,9 +3606,7 @@ impl App {
                             }
                             for i in range {
                                 let path = &q.files.paths[q.matches[i]];
-                                let button = egui::Button::selectable(i == q.selected, path.to_string_lossy())
-                                    .wrap_mode(egui::TextWrapMode::Truncate);
-                                if ui.add_sized([ui.available_width(), row_height], button).clicked() {
+                                if path_row(ui, &path.to_string_lossy(), i == q.selected, row_height).clicked() {
                                     chosen = Some(path.clone());
                                 }
                             }
@@ -4328,6 +4332,95 @@ fn activity_button(ui: &mut egui::Ui, icon: &str, on: bool) -> egui::Response {
     )
 }
 
+impl App {
+    /// Copies `relative/path:line` (or `path:first-last` for a selection over several lines)
+    /// of the caret in the active file.
+    fn copy_line_reference(&mut self) {
+        let root = self.root.clone();
+        let Some(Tab::File(doc)) = self.tabs.get_mut(self.active) else {
+            self.message = "Open a file to copy a line reference".into();
+            return;
+        };
+        let path = root
+            .as_deref()
+            .and_then(|root| workspace::relative_path(root, &doc.path))
+            .unwrap_or_else(|| doc.path.to_string_lossy().into_owned());
+        let len = doc.text.len();
+        let range = doc.ed.primary().range();
+        let range = range.start.min(len)..range.end.min(len);
+        let index = doc.ed.index(&doc.text, doc.version);
+        let lines = crate::file_history::selected_lines(range.clone(), |byte| index.line_of_byte(byte))
+            .unwrap_or_else(|| (index.line_of_byte(range.start) + 1)..=(index.line_of_byte(range.start) + 1));
+        let text = line_reference(&path, lines);
+        self.ctx.copy_text(text.clone());
+        self.message = format!("Copied {text}");
+    }
+}
+
+/// `path:line`, or `path:first-last` for several lines (1-based).
+fn line_reference(path: &str, lines: std::ops::RangeInclusive<usize>) -> String {
+    if lines.start() == lines.end() {
+        format!("{path}:{}", lines.start())
+    } else {
+        format!("{path}:{}-{}", lines.start(), lines.end())
+    }
+}
+
+/// A selectable list row showing a path, left-aligned; a path too long for the row
+/// loses the middle of its folders, so its start and the whole file name stay visible.
+fn path_row(ui: &mut egui::Ui, path: &str, selected: bool, height: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected || response.hovered() {
+            ui.painter().rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+        }
+        let pad = ui.spacing().button_padding.x;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let shown = elide_path_middle(ui, path, &font, rect.width() - 2.0 * pad);
+        let painter = ui.painter_at(rect);
+        painter.text(
+            rect.left_center() + egui::vec2(pad, 0.0),
+            egui::Align2::LEFT_CENTER,
+            &shown,
+            font,
+            visuals.text_color(),
+        );
+        if shown != path {
+            return response.on_hover_text(path);
+        }
+    }
+    response
+}
+
+/// `path` if it fits in `width`, else its start + "…" + its end, keeping at least the
+/// whole file name (after the last `/` or `\`) and as much of the start as fits.
+fn elide_path_middle(ui: &egui::Ui, path: &str, font: &egui::FontId, width: f32) -> String {
+    let fits = |text: &str| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x) <= width;
+    if fits(path) {
+        return path.to_owned();
+    }
+    let chars: Vec<char> = path.chars().collect();
+    let name_start = chars.iter().rposition(|&c| c == '/' || c == '\\').unwrap_or(0);
+    let with = |head: usize, tail: usize| -> String {
+        chars[..head]
+            .iter()
+            .chain(std::iter::once(&'…'))
+            .chain(&chars[chars.len() - tail..])
+            .collect()
+    };
+    let name_len = chars.len() - name_start;
+    // The longest start that fits beside the whole file name.
+    let (mut lo, mut hi) = (0, name_start);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fits(&with(mid, name_len)) { lo = mid } else { hi = mid - 1 }
+    }
+    with(lo, name_len)
+}
+
+const SKIP_COMMENTS_TIP: &str = "Skip matches in comments (// and /* */ in C-like languages, # in Python and shell, ...)";
+
 fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str) {
     let text = RichText::new(label).monospace().strong();
     if ui.selectable_label(*on, text).on_hover_text(tip).clicked() {
@@ -4953,7 +5046,7 @@ struct DiskText {
     raw_crlf: Option<Arc<str>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum DiskAction {
     Reload,
     Compare,
@@ -5177,7 +5270,31 @@ fn fuzzy_filter(lower: &[String], query: &str, limit: usize, recent_count: Optio
 
 #[cfg(test)]
 mod tests {
-    use super::language_name;
+    use super::{Color32, egui, elide_path_middle, language_name, line_reference};
+
+    #[test]
+    fn line_references() {
+        assert_eq!(line_reference("src/main.c", 345..=345), "src/main.c:345");
+        assert_eq!(line_reference("src/main.c", 10..=12), "src/main.c:10-12");
+    }
+
+    #[test]
+    fn long_paths_lose_their_middle_not_their_file_name() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_owned(), font.clone(), Color32::WHITE).size().x);
+            let path = "src/some/very/deeply/nested/folder/structure/component/widget_file.rs";
+            assert_eq!(elide_path_middle(ui, path, &font, 10_000.0), path);
+            let room = width("src/some/…/widget_file.rs") + 1.0;
+            let shown = elide_path_middle(ui, path, &font, room);
+            assert!(shown.starts_with("src/some/") && shown.ends_with("…/widget_file.rs"), "{shown}");
+            assert!(width(&shown) <= room);
+            // No room at all: still the whole file name.
+            assert_eq!(elide_path_middle(ui, path, &font, 5.0), "…/widget_file.rs");
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn fuzzy_filter_ranks_file_name_matches_first_and_is_fast() {

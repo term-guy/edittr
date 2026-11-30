@@ -9,20 +9,42 @@ pub(super) fn show(
     lay: &Layout<'_>,
     version: u64,
     highlighted: &[highlights::Highlight],
+    gutter_right: f32,
 ) -> Option<Command> {
     let key = resp.id.with("navigation_menu_position");
     if resp.secondary_clicked()
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let byte = lay.byte_at(lines, pos);
-        resp.ctx.data_mut(|data| data.insert_temp(key, (version, byte)));
+        // Over the line numbers: the start of that line, and the line's own menu.
+        let in_gutter = pos.x < gutter_right;
+        let byte = if in_gutter {
+            lines.ix.line_start(lay.line_at(pos).min(lines.ix.lines() - 1))
+        } else {
+            lay.byte_at(lines, pos)
+        };
+        resp.ctx.data_mut(|data| data.insert_temp(key, (version, byte, in_gutter)));
     }
     let target = resp
         .ctx
-        .data(|data| data.get_temp::<(u64, usize)>(key))
-        .filter(|&(v, _)| v == version);
+        .data(|data| data.get_temp::<(u64, usize, bool)>(key))
+        .filter(|&(v, ..)| v == version);
+    let in_gutter = target.is_some_and(|(.., g)| g);
+    let target = target.map(|(v, byte, _)| (v, byte));
     let mut command = None;
     resp.context_menu(|ui| {
+        if in_gutter {
+            let entry = commands::entry(Command::CopyLineReference);
+            let button = egui::Button::new("Copy line reference").shortcut_text(entry.shortcut_text(ui.ctx()));
+            if ui
+                .add(button)
+                .on_hover_text("Copy the file's relative path and line, e.g. src/main.c:345")
+                .clicked()
+            {
+                command = Some(Command::CopyLineReference);
+                ui.close();
+            }
+            return;
+        }
         // The word or selection a highlight command would act on.
         let term = target.and_then(|(_, byte)| {
             let sel = st.sels.iter().find(|s| s.range().contains(&byte)).map_or(byte..byte, |s| s.range());

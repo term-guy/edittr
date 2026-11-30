@@ -330,6 +330,7 @@ impl App {
             }
             Command::FileHistory => self.active_history(false),
             Command::SelectionHistory => self.active_history(true),
+            Command::CopyLineReference => self.copy_line_reference(),
             Command::MarkdownPreview => self.open_markdown_preview(self.active),
             Command::SelectForComparison => {
                 if let Some(path) = self.active_path().map(Path::to_owned) {

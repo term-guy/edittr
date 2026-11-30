@@ -6,6 +6,7 @@ mod bundled;
 mod ccompilers;
 mod clangd;
 mod commands;
+mod comments;
 mod compdb;
 mod desktop_entry;
 mod diagnostics;
