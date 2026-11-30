@@ -109,7 +109,8 @@ impl Files {
                         }
                         let response = ui.add_sized(
                             [ui.available_width(), row_height],
-                            egui::Button::selectable(selected, label).truncate(),
+                            // The empty right text takes the spare width, so the label stays on the left.
+                            egui::Button::selectable(selected, label).right_text("").truncate(),
                         );
                         let response = if let Some((change, _)) = change {
                             response.on_hover_text(match &change.old_path {

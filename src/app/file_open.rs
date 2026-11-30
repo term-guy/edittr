@@ -68,6 +68,51 @@ pub(super) fn read_disk_text(path: &Path, previous: Option<Encoding>) -> std::io
 }
 
 impl App {
+    /// Files and folders dragged in from the system's file manager: a hint while they hover,
+    /// then each dropped file opens in a tab and a dropped folder becomes the project.
+    pub(super) fn file_drops(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            let paths: Vec<std::path::PathBuf> = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            (!i.raw.hovered_files.is_empty(), paths)
+        });
+        if hovering {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop")));
+            let rect = ctx.content_rect();
+            let visuals = ctx.global_style().visuals.clone();
+            painter.rect_filled(rect, 0.0, visuals.extreme_bg_color.gamma_multiply(0.75));
+            painter.rect_stroke(
+                rect.shrink(6.0),
+                8.0,
+                egui::Stroke::new(2.0, visuals.selection.stroke.color),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to open (a folder opens as the project)",
+                egui::FontId::proportional(20.0),
+                visuals.strong_text_color(),
+            );
+        }
+        let mut folder = None;
+        for path in dropped {
+            if path.is_dir() {
+                folder.get_or_insert(path);
+            } else if path.is_file() {
+                self.open_file(&path);
+            }
+        }
+        if let Some(dir) = folder {
+            self.set_root(workspace::canonical(&dir).unwrap_or(dir));
+        }
+    }
+
     pub(super) fn open_file(&mut self, path: &Path) {
         self.open_with_target(path, Target::None);
     }

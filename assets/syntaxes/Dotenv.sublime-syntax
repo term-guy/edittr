@@ -1,0 +1,47 @@
+%YAML 1.2
+---
+# .env files: KEY=value lines, optional `export`, quoted values, ${VAR} interpolation, # comments.
+name: Dotenv
+file_extensions: [env, .env, dotenv, envrc, .envrc, flaskenv, .flaskenv]
+scope: source.dotenv
+contexts:
+  main:
+    - match: '^\s*#.*$'
+      scope: comment.line.dotenv
+    - match: '^\s*(export)\b'
+      captures:
+        1: keyword.other.export.dotenv
+    - match: '([A-Za-z_][A-Za-z0-9_.\-]*)\s*(=)'
+      captures:
+        1: keyword.other.definition.dotenv
+        2: keyword.operator.assignment.dotenv
+      push: value
+  value:
+    - match: '$'
+      pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.dotenv
+      push: double
+    - match: "'[^']*'?"
+      scope: string.quoted.single.dotenv
+    - match: '`[^`]*`?'
+      scope: string.quoted.other.dotenv
+    - match: '\s#.*$'
+      scope: comment.line.dotenv
+    - include: interpolation
+    - match: '(?i)\b(true|false|yes|no|on|off|null)\b'
+      scope: constant.language.dotenv
+    - match: '(?<![\w.:/\-])[-+]?\d+(?:\.\d+)?(?![\w.:/\-])'
+      scope: constant.numeric.dotenv
+  double:
+    # Double-quoted values may span lines.
+    - meta_scope: string.quoted.double.dotenv
+    - match: '"'
+      scope: punctuation.definition.string.end.dotenv
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.dotenv
+    - include: interpolation
+  interpolation:
+    - match: '\$\{[^}\n]*\}|\$[A-Za-z_][A-Za-z0-9_]*'
+      scope: variable.other.dotenv

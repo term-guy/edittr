@@ -104,7 +104,7 @@ impl App {
         let (hint, hex_size) = match self.tabs.get(self.active) {
             Some(Tab::File(doc)) => (line_hint(doc.line_col().0 + 1, doc.text.lines().count().max(1)), None),
             Some(Tab::Large(v)) => (line_hint(v.window.0 + 1, v.index.lines()), None),
-            Some(Tab::Hex(v)) if v.size() != 0 => (format!("Byte offset (0–0x{:X}), decimal or hex", v.size() - 1), Some(v.size())),
+            Some(Tab::Hex(v)) if v.size() != 0 => (v.goto_hint(), Some(v.size())),
             _ => {
                 self.goto_line = None;
                 return;
@@ -113,6 +113,10 @@ impl App {
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut go = None;
         let mut offset = None;
+        let hex_view = match self.tabs.get(self.active) {
+            Some(Tab::Hex(v)) => Some(&**v),
+            _ => None,
+        };
         egui::Window::new(if hex_size.is_some() { "Go to offset" } else { "Go to line" })
             .id(egui::Id::unique("goto_line"))
             .title_bar(false)
@@ -129,10 +133,10 @@ impl App {
                     r.request_focus();
                 }
                 let submit = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if let Some(size) = hex_size {
-                    let target = crate::hex::parse_offset(&state.text).filter(|&offset| offset < size);
+                if let (Some(_), Some(view)) = (hex_size, hex_view) {
+                    let target = crate::hex::parse_offset(&state.text).and_then(|value| view.offset_for(value));
                     if !state.text.trim().is_empty() && target.is_none() {
-                        ui.colored_label(ui.visuals().error_fg_color, "Enter an in-range offset, e.g. 255 or 0xFF");
+                        ui.colored_label(ui.visuals().error_fg_color, "Enter an in-range value, e.g. 255 or 0xFF");
                     }
                     if submit {
                         offset = target;

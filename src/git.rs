@@ -376,6 +376,25 @@ pub fn list_files(dir: &Path) -> Option<Vec<String>> {
         .map(|s| s.split_terminator('\0').map(str::to_string).collect())
 }
 
+/// Ignored files that aren't inside an ignored folder (`.env`, `local.properties`, ...),
+/// relative to `dir`. Ignored folders (`target/`, `node_modules/`) are left out whole.
+pub fn list_ignored_files(dir: &Path) -> Vec<String> {
+    run(
+        dir,
+        &[
+            "ls-files",
+            "-z",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ],
+    )
+    .map(|s| s.split_terminator('\0').filter(|p| !p.ends_with('/')).map(str::to_string).collect())
+    .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub struct Commit {
     pub hash: String,

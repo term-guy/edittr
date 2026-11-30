@@ -25,10 +25,28 @@ static ASSETS: OnceLock<Assets> = OnceLock::new();
 
 fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| Assets {
-        syntaxes: SyntaxSet::load_defaults_newlines(),
+        syntaxes: syntaxes(),
         themes: ThemeSet::load_defaults(),
         scopes: Scopes::new(),
     })
+}
+
+/// Grammars the bundled set lacks: config files (INI, .env, TOML).
+const EXTRA_SYNTAXES: [&str; 3] = [
+    include_str!("../assets/syntaxes/INI.sublime-syntax"),
+    include_str!("../assets/syntaxes/Dotenv.sublime-syntax"),
+    include_str!("../assets/syntaxes/TOML.sublime-syntax"),
+];
+
+fn syntaxes() -> SyntaxSet {
+    let mut builder = SyntaxSet::load_defaults_newlines().into_builder();
+    for source in EXTRA_SYNTAXES {
+        match syntect::parsing::SyntaxDefinition::load_from_str(source, true, None) {
+            Ok(syntax) => builder.add(syntax),
+            Err(e) => debug_assert!(false, "bad bundled grammar: {e}"),
+        }
+    }
+    builder.build()
 }
 
 /// Load the syntax definitions on a background thread so opening the first file doesn't stall.
@@ -154,6 +172,8 @@ fn hash_str(s: &str) -> u64 {
 
 fn syntax(lang: &str) -> Option<&'static SyntaxReference> {
     let ss = &assets().syntaxes;
+    // `.env.local`, `.env.production`, ...
+    let lang = if lang.starts_with(".env.") { "env" } else { lang };
     ss.find_syntax_by_name(lang)
         .or_else(|| ss.find_syntax_by_extension(lang))
         .or_else(|| match lang {
@@ -947,5 +967,44 @@ mod tests {
         // Re-highlighting one line (plus hashing) is far below a full pass.
         assert!(t.elapsed() < std::time::Duration::from_millis(50), "{:?}", t.elapsed());
         assert_eq!(c.lines.len(), 2000);
+    }
+
+    #[test]
+    fn config_file_grammars() {
+        for (lang, name) in [
+            ("ini", "INI"),
+            ("cfg", "INI"),
+            (".env", "Dotenv"),
+            ("env", "Dotenv"),
+            (".env.local", "Dotenv"),
+            ("toml", "TOML"),
+        ] {
+            assert_eq!(syntax(lang).map(|s| s.name.as_str()), Some(name), "{lang}");
+        }
+        let highlighter = Highlighter::new(theme(true));
+        let parts = |lang: &str, line: &str| {
+            let syntax = syntax(lang).unwrap();
+            let mut state = (ParseState::new(syntax), HighlightState::new(&highlighter, ScopeStack::new()));
+            let text = format!("{line}\n");
+            let (spans, _) = highlight_line(&text, &mut state, &highlighter, false, Color32::WHITE, &mut ScopeCache::new());
+            spans
+                .into_iter()
+                .map(|s| (line[s.range.start.min(line.len())..s.range.end.min(line.len())].to_string(), s.part))
+                .collect::<Vec<_>>()
+        };
+        let has = |spans: &[(String, Part)], text: &str, part: Part| spans.iter().any(|(t, p)| t.trim() == text && *p == part);
+        let ini = parts("ini", "[server]");
+        assert!(has(&ini, "server", Part::Type), "{ini:?}");
+        let ini = parts("ini", "port = 8080 ; note");
+        assert!(
+            has(&ini, "port", Part::Keyword) && has(&ini, "8080", Part::Number) && has(&ini, "; note", Part::Comment),
+            "{ini:?}"
+        );
+        let env = parts("env", "export API_URL=\"https://${HOST}/v1\" # prod");
+        assert!(has(&env, "API_URL", Part::Keyword) && has(&env, "# prod", Part::Comment), "{env:?}");
+        let env = parts("env", "LIB_PATH=${HOME}/lib");
+        assert!(has(&env, "${HOME}", Part::Variable), "{env:?}");
+        let toml = parts("toml", "version = \"1.2\"  # x");
+        assert!(has(&toml, "version", Part::Keyword) && has(&toml, "# x", Part::Comment), "{toml:?}");
     }
 }

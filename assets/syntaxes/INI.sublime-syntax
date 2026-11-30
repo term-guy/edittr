@@ -1,0 +1,35 @@
+%YAML 1.2
+---
+# INI-style configuration files: [sections], key = value / key: value, ; and # comments.
+name: INI
+file_extensions: [ini, cfg, cnf, conf, inf, reg, desktop, service, socket, timer, mount, target, path, gitconfig, .gitconfig, gitmodules, .gitmodules, editorconfig, .editorconfig, npmrc, .npmrc, pylintrc, .pylintrc, flake8, .flake8, coveragerc, .coveragerc, pypirc, .pypirc, wgetrc, .wgetrc, url, lnk, iss]
+scope: source.ini
+contexts:
+  main:
+    - match: '^\s*[;#].*$'
+      scope: comment.line.ini
+    - match: '^\s*(\[)([^\]\n]*)(\])'
+      captures:
+        1: punctuation.section.ini
+        2: entity.name.type.section.ini
+        3: punctuation.section.ini
+    - match: '^\s*([^=:\s;#\[][^=:\n]*?)\s*([=:])'
+      captures:
+        1: keyword.other.definition.ini
+        2: keyword.operator.assignment.ini
+      push: value
+  value:
+    - match: '$'
+      pop: true
+    - match: '"(?:[^"\\\n]|\\.)*"?'
+      scope: string.quoted.double.ini
+    - match: "'[^'\\n]*'?"
+      scope: string.quoted.single.ini
+    - match: '\s[;#].*$'
+      scope: comment.line.ini
+    - match: '(?i)\b(true|false|yes|no|on|off|null|none)\b'
+      scope: constant.language.ini
+    - match: '(?<![\w.])[-+]?(?:0x[0-9a-fA-F]+|\d+(?:\.\d+)?)(?![\w.])'
+      scope: constant.numeric.ini
+    - match: '\$\{[^}\n]*\}|%\([^)\n]*\)s|%[A-Za-z_]\w*%'
+      scope: variable.other.ini

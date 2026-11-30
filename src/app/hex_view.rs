@@ -43,6 +43,8 @@ pub(super) struct Viewer {
     cursor: Option<u64>,
     selection: Option<(u64, u64, bool)>,
     dragging: bool,
+    /// A decoded firmware image (Intel HEX / S-record): addresses of the laid-out bytes.
+    map: Option<Arc<crate::firmware::Map>>,
 }
 
 impl Drop for Viewer {
@@ -63,6 +65,47 @@ impl Viewer {
             },
             None,
         )
+    }
+
+    /// A firmware image decoded from `path`, shown at its real addresses.
+    pub(super) fn firmware(path: PathBuf, source: Source, map: crate::firmware::Map) -> Self {
+        let title = format!("{} (Memory)", dir_name(&path));
+        let mut view = Self::new(
+            path,
+            title,
+            Pair {
+                left: source,
+                right: Source::empty(),
+            },
+            None,
+        );
+        view.map = Some(Arc::new(map));
+        view
+    }
+
+    pub(super) fn is_firmware_of(&self, path: &Path) -> bool {
+        self.map.is_some() && self.path == path
+    }
+
+    /// The laid-out offset for a number typed in Go to (an address for a firmware image).
+    pub(super) fn offset_for(&self, value: u64) -> Option<u64> {
+        match &self.map {
+            Some(map) => map.offset_of(value),
+            None => (value < self.size()).then_some(value),
+        }
+    }
+
+    pub(super) fn goto_hint(&self) -> String {
+        match &self.map {
+            Some(map) => {
+                let (first, last) = (map.segments().first(), map.segments().last());
+                match (first, last) {
+                    (Some(a), Some(b)) => format!("Address (0x{:X}–0x{:X}), decimal or hex", a.address(), b.address() + b.len() - 1),
+                    _ => "Address".into(),
+                }
+            }
+            None => format!("Byte offset (0–0x{:X}), decimal or hex", self.size().saturating_sub(1)),
+        }
     }
 
     pub(super) fn comparison(path: PathBuf, title: String, pair: Pair, labels: (String, String), ctx: &egui::Context) -> Self {
@@ -92,6 +135,7 @@ impl Viewer {
             cursor: None,
             selection: None,
             dragging: false,
+            map: None,
         }
     }
 
@@ -105,7 +149,7 @@ impl Viewer {
     }
 
     pub(super) fn is_file(&self, path: &Path) -> bool {
-        self.labels.is_none() && self.path == path
+        self.labels.is_none() && self.map.is_none() && self.path == path
     }
 
     pub(super) fn size(&self) -> u64 {
@@ -233,10 +277,48 @@ impl Viewer {
                 {
                     self.navigate(false, ui.ctx());
                 }
+            } else if let Some(map) = self.map.clone() {
+                let segments = map.segments();
+                let mut text = format!(
+                    "{} · {} data bytes in {} block{}",
+                    map.format.name(),
+                    map.data_bytes(),
+                    segments.len(),
+                    if segments.len() == 1 { "" } else { "s" }
+                );
+                if let Some(start) = map.start {
+                    let _ = write!(text, " · entry 0x{start:X}");
+                }
+                ui.label(text);
+                let from = self.cursor.unwrap_or(self.top.saturating_mul(ROW_SIZE));
+                let current = segments.partition_point(|s| s.offset <= from).saturating_sub(1);
+                let describe =
+                    |s: &crate::firmware::Segment| format!("0x{:08X}–0x{:08X} ({} bytes)", s.address(), s.address() + s.len() - 1, s.len());
+                if let Some(selected) = segments.get(current) {
+                    let mut jump = None;
+                    egui::ComboBox::from_id_salt(("firmware-block", &self.path))
+                        .selected_text(describe(selected))
+                        .show_ui(ui, |ui| {
+                            for (i, segment) in segments.iter().enumerate() {
+                                if ui.selectable_label(i == current, describe(segment)).clicked() {
+                                    jump = Some(segment.data.start);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Data blocks: pick one to go to it");
+                    if let Some(offset) = jump {
+                        self.go_to(offset);
+                    }
+                }
             } else {
                 ui.label(format!("{} bytes", self.size()));
             }
-            ui.weak("Ctrl+G to go to offset");
+            ui.weak(if self.map.is_some() {
+                "Ctrl+G to go to address"
+            } else {
+                "Ctrl+G to go to offset"
+            });
             if pages > 1 {
                 ui.separator();
                 if ui
@@ -303,7 +385,7 @@ impl Viewer {
                     ui.painter().text(
                         rect.left_center(),
                         egui::Align2::LEFT_CENTER,
-                        format!("{:0OFFSET_WIDTH$X}", row * ROW_SIZE),
+                        format!("{:0OFFSET_WIDTH$X}", self.shown_address(row * ROW_SIZE)),
                         font.clone(),
                         ui.visuals().weak_text_color(),
                     );
@@ -327,6 +409,14 @@ impl Viewer {
                             egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT),
                         );
                     }
+                }
+                if self.map.as_ref().is_some_and(|map| map.starts_segment(offset)) {
+                    let y = rect.top() - ui.spacing().item_spacing.y / 2.0;
+                    ui.painter().hline(
+                        rect.x_range(),
+                        y,
+                        egui::Stroke::new(1.0, ui.visuals().warn_fg_color.gamma_multiply(0.6)),
+                    );
                 }
                 let galley = ui.painter().layout_job(job);
                 ui.painter().galley(
@@ -415,7 +505,7 @@ impl Viewer {
         };
         let normal = format(visuals.text_color(), Color32::TRANSPARENT);
         let weak = format(visuals.weak_text_color(), Color32::TRANSPARENT);
-        job.append(&format!("{offset:0OFFSET_WIDTH$X}  "), 0.0, weak.clone());
+        job.append(&format!("{:0OFFSET_WIDTH$X}  ", self.shown_address(offset)), 0.0, weak.clone());
         let mut styles = Vec::with_capacity(ROW_BYTES);
         let ascii = hex::ascii(bytes);
         for (i, different) in diff.iter().copied().enumerate() {
@@ -431,7 +521,11 @@ impl Viewer {
             } else {
                 normal.clone()
             };
-            if let Some(byte) = bytes.get(i) {
+            let absent = self.map.as_ref().is_some_and(|map| !map.present(at));
+            if absent && i < bytes.len() {
+                // Not in the image (outside its blocks): no value.
+                job.append("··", 0.0, if selected || focused { style.clone() } else { weak.clone() });
+            } else if let Some(byte) = bytes.get(i) {
                 let mut value = String::new();
                 let _ = write!(value, "{byte:02X}");
                 job.append(&value, 0.0, style.clone());
@@ -443,8 +537,14 @@ impl Viewer {
         }
         job.append(" ", 0.0, weak.clone());
         for (i, style) in styles.into_iter().enumerate() {
-            job.append(ascii.get(i..i + 1).unwrap_or(" "), 0.0, style);
+            let absent = self.map.as_ref().is_some_and(|map| !map.present(offset + i as u64));
+            job.append(if absent { " " } else { ascii.get(i..i + 1).unwrap_or(" ") }, 0.0, style);
         }
+    }
+
+    /// The address shown for a byte offset: the firmware address, or the offset itself.
+    fn shown_address(&self, offset: u64) -> u64 {
+        self.map.as_ref().map_or(offset, |map| map.address(offset))
     }
 }
 
@@ -480,12 +580,64 @@ pub(super) fn vcs_comparison(
     Ok((Tab::Hex(Box::new(hex)), false))
 }
 
+pub(super) type DecodedFirmware = Result<(PathBuf, Source, crate::firmware::Map), String>;
+
+/// Above a firmware image's text (Intel HEX / S-record): what it is, and a button to see it
+/// as memory. Returns whether the button was clicked.
+pub(super) fn firmware_bar(ui: &mut egui::Ui, doc: &Doc) -> bool {
+    if !crate::firmware::is_image_extension(&doc.lang) {
+        return false;
+    }
+    let head = &doc.text[..doc.text.floor_char_boundary(512)];
+    let Some(format) = crate::firmware::detect(head) else {
+        return false;
+    };
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.weak(format!("{} firmware image", format.name()));
+        clicked = ui
+            .small_button(format!("{} View as memory", ic::EYE))
+            .on_hover_text("Decode the records and show the bytes at their addresses (hex view)")
+            .clicked();
+    });
+    clicked
+}
+
 impl App {
+    /// Decodes the firmware image in tab `i` (its current text, unsaved edits too) for the memory view.
+    pub(super) fn view_firmware(&mut self, i: usize) {
+        let Some(Tab::File(doc)) = self.tabs.get(i) else { return };
+        let (path, text) = (doc.path.clone(), doc.text.clone());
+        self.message = format!("Decoding {}…", doc.name());
+        self.firmware_rx = Some(background(&self.ctx, move || {
+            let image = crate::firmware::parse(&text).map_err(|e| format!("{}: {e}", dir_name(&path)))?;
+            let (bytes, map) = crate::firmware::layout(image, ROW_SIZE);
+            let source = Source::from_bytes(&bytes).map_err(|e| e.to_string())?;
+            Ok((path, source, map))
+        }));
+    }
+
     pub(super) fn poll_hex_tabs(&mut self, ctx: &egui::Context) {
         for tab in &mut self.tabs {
             if let Tab::Hex(viewer) = tab {
                 viewer.poll(ctx);
             }
+        }
+        match receive(&mut self.firmware_rx) {
+            Some(Ok((path, source, map))) => {
+                self.message.clear();
+                let viewer = Viewer::firmware(path.clone(), source, map);
+                // Decoding again (after edits) replaces the open memory view.
+                if let Some(i) = self.tabs.iter().position(|t| matches!(t, Tab::Hex(v) if v.is_firmware_of(&path))) {
+                    self.tabs[i] = Tab::Hex(Box::new(viewer));
+                    self.activate_tab(i);
+                } else {
+                    self.tabs.push(Tab::Hex(Box::new(viewer)));
+                    self.activate_tab(self.tabs.len() - 1);
+                }
+            }
+            Some(Err(error)) => self.message = error,
+            None => {}
         }
     }
 

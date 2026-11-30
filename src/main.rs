@@ -15,6 +15,7 @@ mod editor;
 mod editorconfig;
 mod encoding;
 mod file_history;
+mod firmware;
 mod fonts;
 mod formatter;
 mod git;

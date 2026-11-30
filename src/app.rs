@@ -606,6 +606,8 @@ pub struct App {
     changes_collapsed: session::FolderSet<String>,
     /// Search-in-files matches in a document: ((doc id, version, search gen), byte ranges).
     search_marks: Option<((u64, u64, u64), SearchMarks)>,
+    /// A firmware image (Intel HEX / S-record) being decoded for the memory view.
+    firmware_rx: Option<Receiver<hex_view::DecodedFirmware>>,
     /// Bumped whenever `status` is replaced; keys the cached Changes rows.
     status_gen: u64,
     /// Visible Changes rows for (status_gen, tree view, collapsed folders), built once.
@@ -731,6 +733,7 @@ impl App {
             changes_collapsed: session::FolderSet::default(),
             status_gen: 0,
             search_marks: None,
+            firmware_rx: None,
             changes_rows: None,
             #[cfg(feature = "tour")]
             tour: tour::Tour::from_env(),
@@ -1739,7 +1742,16 @@ impl App {
             }
             ctx.request_repaint();
             let recent: HashSet<&Path> = recent.iter().map(Path::new).collect();
-            let paths = project_files(&root, vcs, &ignored)
+            let mut files = project_files(&root, vcs, &ignored);
+            // Gitignored files such as `.env` are often the ones people go looking for.
+            if vcs == Some(Vcs::Git) {
+                files.extend(
+                    crate::git::list_ignored_files(&root)
+                        .into_iter()
+                        .filter(|rel| !workspace::is_ignored(rel, &ignored) && !crate::clangd::is_index_path(Path::new(rel))),
+                );
+            }
+            let paths = files
                 .into_iter()
                 .filter(|path| !recent.contains(Path::new(path)))
                 .map(PathBuf::from)
@@ -3160,6 +3172,7 @@ impl App {
         let mut editor_out = None;
         let mut diff_hunk = None;
         let mut disk_action = None;
+        let mut view_memory = false;
         // Diagnostics of the active file, for squiggles (collected before borrowing the tab).
         let diags = self.squiggles_for(active, ui.visuals());
         // The completion popup takes its keys before the editor sees them.
@@ -3200,6 +3213,7 @@ impl App {
                         || rename_open;
                     self.find.bar(ui, doc, dialog_open);
                     disk_action = disk_changed_bar(ui, doc);
+                    view_memory = hex_view::firmware_bar(ui, doc);
                     let fresh = match active_vcs {
                         Some(Vcs::Svn) => doc.blame_version.is_some() && !doc.dirty(),
                         _ => doc.blame_version == Some(doc.version),
@@ -3328,6 +3342,9 @@ impl App {
         }
         if let Some(action) = disk_action {
             self.disk_changed(active, action);
+        }
+        if view_memory {
+            self.view_firmware(active);
         }
         if let Some(out) = &editor_out {
             self.gutter_popup(ui, active, 0, out.gutter_click);
@@ -3858,6 +3875,7 @@ impl eframe::App for App {
             return;
         }
         self.poll_background(&ctx);
+        self.file_drops(&ctx);
         self.explorer_rename_shortcut(&ctx);
         self.begin_explorer_input(&ctx);
         self.shortcuts(&ctx);
@@ -5349,6 +5367,15 @@ mod tests {
         let m = fuzzy_filter(&many, "mod5file9", 200, None);
         assert_eq!(m.len(), 200);
         eprintln!("fuzzy_filter over 100k paths: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn fuzzy_filter_puts_an_exact_dotfile_name_first() {
+        let lower: Vec<String> = ["config/template.env", "template.env", ".env"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(super::fuzzy_filter(&lower, ".env", 10, Some(0)).first(), Some(&2));
     }
 
     #[test]

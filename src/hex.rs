@@ -104,7 +104,11 @@ impl Source {
         })
     }
 
-    #[cfg(any(test, feature = "tour"))]
+    /// Bytes made in memory (a decoded firmware image), spooled to a temporary file like other sources.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        Self::fixture(bytes)
+    }
+
     pub(crate) fn fixture(bytes: &[u8]) -> io::Result<Self> {
         use std::io::Write as _;
         let (temp, mut file) = TemporaryFile::create()?;
