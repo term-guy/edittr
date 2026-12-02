@@ -197,6 +197,10 @@ pub struct Viewer {
     /// Scroll so this line is at the top next frame.
     pub scroll_to: Option<usize>,
     pub error: Option<String>,
+    /// Selected text: (anchor, head) as (line, char).
+    pub sel: Option<((usize, usize), (usize, usize))>,
+    /// Ctrl+F: focus the find field next frame.
+    pub focus_find: bool,
 }
 
 impl Drop for Viewer {
@@ -224,6 +228,8 @@ impl Viewer {
             goto_line: String::new(),
             scroll_to: None,
             error: None,
+            sel: None,
+            focus_find: false,
         }
     }
 
@@ -253,6 +259,34 @@ impl Viewer {
             ctx.request_repaint();
         });
         self.window_rx = Some((want, rx));
+    }
+
+    /// The selected text (at most `MAX_COPY` lines; lines outside the shown window are read
+    /// from the file).
+    pub fn selected_text(&self) -> Option<String> {
+        const MAX_COPY: usize = 10_000;
+        let (a, b) = self.sel?;
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if start == end {
+            return None;
+        }
+        let last = end.0.min(start.0 + MAX_COPY);
+        let read;
+        let lines: Vec<&str> = if (start.0..=last).all(|l| self.line(l).is_some()) {
+            (start.0..=last).filter_map(|l| self.line(l)).collect()
+        } else {
+            read = read_lines(&self.path, &self.index, start.0..last + 1);
+            read.iter().map(String::as_str).collect()
+        };
+        let mut out = Vec::new();
+        for (i, text) in lines.iter().enumerate() {
+            let l = start.0 + i;
+            let chars: Vec<char> = text.chars().collect();
+            let from = if l == start.0 { start.1.min(chars.len()) } else { 0 };
+            let to = if l == end.0 { end.1.min(chars.len()) } else { chars.len() };
+            out.push(chars[from.min(to)..to].iter().collect::<String>());
+        }
+        Some(out.join("\n"))
     }
 
     pub fn line(&self, l: usize) -> Option<&str> {

@@ -6,7 +6,6 @@ mod code_navigation;
 mod commit_view;
 mod delete;
 mod diff_edit;
-mod diff_find;
 mod document_save;
 mod file_history;
 mod file_open;
@@ -58,14 +57,16 @@ const FALLBACK_POLL: Duration = Duration::from_secs(3);
 const ACTIVITY_POLL: Duration = Duration::from_millis(250);
 const HIGHLIGHT_LIMIT: usize = 1_000_000; // bytes; bigger files are shown as plain text
 type DirEntries = Vec<(PathBuf, bool)>;
-/// A read-only side-by-side selection: (left side?, anchor (row, char), head (row, char)).
-type SbsSelection = (bool, (usize, usize), (usize, usize));
 /// Byte ranges of search-in-files matches in one document.
 type SearchMarks = Arc<Vec<std::ops::Range<usize>>>;
 struct LiveDiffMarks<'a> {
     line_bg: &'a [(usize, Color32)],
     gutter: &'a [(usize, Color32, bool)],
     button: Option<(&'static str, &'static str)>,
+    /// Unchanged lines hidden in "Changes only".
+    skip: &'a [std::ops::Range<usize>],
+    /// The changed part of changed lines (byte ranges, sorted).
+    char_bg: &'a [(std::ops::Range<usize>, Color32)],
 }
 
 struct Doc {
@@ -118,9 +119,68 @@ struct Doc {
     /// Per-frame values cached by `version` (they are O(file size) to compute).
     dirty_cache: std::cell::Cell<(u64, bool)>,
     line_col_cache: std::cell::Cell<(u64, usize, (usize, usize))>,
+    /// A snapshot (a side of a comparison, an old version): selectable and searchable, never edited.
+    read_only: bool,
 }
 
+/// Ids of snapshot documents, apart from the tabs' ids (`App::next_doc_id`).
+static NEXT_SNAPSHOT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+
 impl Doc {
+    fn new(id: u64, path: &Path, text: String, crlf: bool, encoding: Encoding, tab_size: usize) -> Self {
+        let lang = language_of(path);
+        let indent = editor::detect_indent(&text, tab_size);
+        let comment = editor::comment_token(&lang.to_lowercase());
+        Doc {
+            id,
+            path: path.to_path_buf(),
+            untitled: false,
+            saved: text.clone(),
+            disk: None,
+            crlf,
+            encoding,
+            saved_crlf: crlf,
+            saved_encoding: encoding,
+            line_endings_explicit: false,
+            disk_version: 0,
+            text,
+            lang,
+            goto: None,
+            goto_keeps_focus: false,
+            side: None,
+            cursor: 0,
+            anchor: 0,
+            ed: Default::default(),
+            indent,
+            comment,
+            version: 0,
+            edited_at: None,
+            blame: None,
+            blame_version: None,
+            blame_rx: None,
+            hl: Default::default(),
+            markers: Default::default(),
+            lsp: Default::default(),
+            dirty_cache: Default::default(),
+            line_col_cache: std::cell::Cell::new((u64::MAX, 0, (0, 0))),
+            read_only: false,
+        }
+    }
+
+    /// Read-only text shown with the editor (a side of a comparison, a patch): `path` names the
+    /// file it is a version of (for its language). CRs before LFs are dropped, as in the editor.
+    fn snapshot(path: &Path, text: &str) -> Self {
+        let text = if text.contains("\r\n") {
+            text.replace("\r\n", "\n")
+        } else {
+            text.to_owned()
+        };
+        let id = NEXT_SNAPSHOT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut doc = Doc::new(id, path, text, false, Encoding::default(), 4);
+        doc.read_only = true;
+        doc
+    }
+
     /// The selected text, if any and if it fits on one line.
     fn selected_text(&self) -> Option<String> {
         let (a, b) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
@@ -271,35 +331,26 @@ type PendingDiff = Receiver<Result<(Tab, bool), String>>;
 struct DiffTab {
     title: String,
     path: PathBuf,
-    lang: String,
+    /// The patch, as the inline view shows it (only the changes, or the whole file).
     lines: Vec<String>,
-    sbs: crate::diff::SideBySide,
+    full_lines: Vec<String>,
+    /// `lines` hold only the changes and the lines around them.
+    changes_only: bool,
     inline: bool,
-    added: usize,
-    removed: usize,
-    /// Row index of the first row of each change block.
-    blocks: Vec<usize>,
-    change_cursor: Option<usize>,
-    /// Row to scroll to on the next frame.
-    jump: Option<usize>,
-    /// First visible row (last frame).
-    top_row: usize,
-    hscroll: f32,
+    /// The inline view's editor: the patch as read-only text, and its line tints.
+    inline_doc: Option<Box<Doc>>,
+    inline_bg: Vec<(usize, Color32)>,
+    inline_dark: bool,
+    /// Shown instead of the comparison: a binary file, a mode change or rename only, ...
+    note: Option<String>,
     source: DiffSource,
     hunk_snapshot: Option<Arc<str>>,
     hunks_stale: bool,
     ignore_eol: bool,
     only_line_endings: bool,
-    /// Working-copy change: editable side-by-side view (see diff_edit.rs).
+    /// The side-by-side panes (None without text to compare): read-only, or with the
+    /// working copy editable on the right (see diff_edit.rs).
     live: Option<Box<diff_edit::LiveDiff>>,
-    /// Text selected in the side-by-side view (read-only): which side, and
-    /// (row, char) anchor and head.
-    sel: Option<SbsSelection>,
-    /// Syntax spans of side-by-side cells, per (row, left side), for `highlighted_dark`.
-    highlighted: HashMap<(usize, bool), Vec<highlight::Span>>,
-    highlighted_dark: bool,
-    /// Ctrl+F in the read-only views (the editable one uses the editor's find bar).
-    find: Option<diff_find::DiffFind>,
 }
 
 #[derive(Clone)]
@@ -334,92 +385,59 @@ impl DiffSource {
 }
 
 impl DiffTab {
-    fn current_change(&self) -> usize {
-        self.change_cursor
-            .unwrap_or_else(|| self.blocks.partition_point(|&row| row <= self.top_row + 3).saturating_sub(1))
-    }
-
-    fn move_change(&mut self, next: bool) {
-        if self.blocks.is_empty() {
+    /// Show only the changes (with `diff::CONTEXT` lines around them) or the whole patch inline.
+    /// (The side-by-side panes hide lines themselves.)
+    fn set_changes_only(&mut self, on: bool) {
+        if self.changes_only == on {
             return;
         }
-        let n = self.blocks.len();
-        let current = self.current_change();
-        let target = if next {
-            (current + 1) % n
+        self.changes_only = on;
+        self.lines = if on {
+            crate::diff::collapse_unified(&self.full_lines, crate::diff::CONTEXT)
         } else {
-            current.checked_sub(1).unwrap_or(n - 1)
+            self.full_lines.clone()
         };
-        self.change_cursor = Some(target);
-        self.jump = Some(self.blocks[target]);
+        self.inline_doc = None;
     }
 
-    fn selected_hunk(&self) -> Option<crate::diff::Hunk> {
-        let (left, a, b) = self.sel?;
-        if a == b {
-            return None;
+    /// The read-only text Ctrl+F searches: the inline patch, or the focused pane. None: the
+    /// working copy (the file's own document) has the focus, or nothing is shown yet.
+    fn find_target(&mut self) -> Option<&mut Doc> {
+        if self.inline {
+            return self.inline_doc.as_deref_mut();
         }
-        let (start, end) = (a.min(b), a.max(b));
-        let last = end.0 + usize::from(end.1 != 0);
-        let mut selected = self.sbs.rows.get(start.0..last)?.iter().filter_map(|row| {
-            let side = if left { &row.left } else { &row.right };
-            side.as_ref().map(|line| line.line)
-        });
-        let first = selected.next()?;
-        let lines = first - 1..selected.next_back().unwrap_or(first);
-        let mut hunks = self
-            .sbs
-            .blocks
-            .iter()
-            .map(|(_, h)| if left { h.clone().reversed() } else { h.clone() })
-            .filter(|h| h.intersects(&lines));
-        let hunk = hunks.next()?.selected(&lines)?;
-        if hunks.next().is_some() {
-            return None;
-        }
-        Some(if left { hunk.reversed() } else { hunk })
+        self.live.as_mut()?.find_target()
+    }
+
+    /// There are changes to stage / unstage hunk by hunk.
+    fn has_changes(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.has_changes())
     }
 
     fn new(title: String, path: PathBuf, text: &str, source: DiffSource, ignore_eol: bool, only_line_endings: bool) -> Self {
-        use crate::diff::Kind;
         let sbs = crate::diff::side_by_side(text);
-        let blocks: Vec<usize> = sbs.blocks.iter().map(|(row, _)| *row).collect();
-        let added = sbs
-            .rows
-            .iter()
-            .filter(|r| matches!(r.kind, Kind::Added | Kind::Changed) && r.right.is_some())
-            .count();
-        let removed = sbs
-            .rows
-            .iter()
-            .filter(|r| matches!(r.kind, Kind::Removed | Kind::Changed) && r.left.is_some())
-            .count();
-        let lang = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-        let jump = blocks.first().copied();
+        let live = (sbs.note.is_none() && !sbs.rows.is_empty()).then(|| {
+            let (left, right, ops) = crate::diff::sides(&sbs.rows);
+            Box::new(diff_edit::LiveDiff::fixed(&path, &left, &right, ops))
+        });
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
         DiffTab {
             title,
             path,
-            lang,
-            lines: text.lines().map(str::to_string).collect(),
-            sbs,
+            full_lines: lines.clone(),
+            lines,
+            changes_only: false,
             inline: false,
-            added,
-            removed,
-            blocks,
-            change_cursor: None,
-            jump,
-            top_row: 0,
-            hscroll: 0.0,
-            sel: None,
+            inline_doc: None,
+            inline_bg: Vec::new(),
+            inline_dark: false,
+            note: sbs.note,
             source,
             hunk_snapshot: None,
             hunks_stale: false,
             ignore_eol,
             only_line_endings,
-            live: None,
-            highlighted: HashMap::new(),
-            highlighted_dark: false,
-            find: None,
+            live,
         }
     }
 }
@@ -634,6 +652,8 @@ pub struct App {
     lsp: problems::LanguageServers,
     problems: problems::Problems,
     goto_rx: Option<Receiver<goto::Outcome>>,
+    /// The pending go to definition put an entry on `nav_back` (dropped if it finds nothing).
+    goto_pushed: bool,
     /// Where we jumped from, for "go back".
     nav_back: Vec<(PathBuf, usize)>,
     /// Positions left with Go back, for Go forward (cleared by a new jump).
@@ -767,6 +787,7 @@ impl App {
             goto_line: None,
             lsp_edit: Default::default(),
             goto_rx: None,
+            goto_pushed: false,
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             install: None,
@@ -1586,42 +1607,8 @@ impl App {
     }
 
     fn add_file_tab(&mut self, path: &Path, text: String, crlf: bool, encoding: Encoding) {
-        let lang = language_of(path);
-        let indent = editor::detect_indent(&text, self.settings.tab_size);
-        let comment = editor::comment_token(&lang.to_lowercase());
-        self.tabs.push(Tab::File(Doc {
-            id: self.next_doc_id,
-            path: path.to_path_buf(),
-            untitled: false,
-            saved: text.clone(),
-            disk: None,
-            crlf,
-            encoding,
-            saved_crlf: crlf,
-            saved_encoding: encoding,
-            line_endings_explicit: false,
-            disk_version: 0,
-            text,
-            lang,
-            goto: None,
-            goto_keeps_focus: false,
-            side: None,
-            cursor: 0,
-            anchor: 0,
-            ed: Default::default(),
-            indent,
-            comment,
-            version: 0,
-            edited_at: None,
-            blame: None,
-            blame_version: None,
-            blame_rx: None,
-            hl: Default::default(),
-            markers: Default::default(),
-            lsp: Default::default(),
-            dirty_cache: Default::default(),
-            line_col_cache: std::cell::Cell::new((u64::MAX, 0, (0, 0))),
-        }));
+        let doc = Doc::new(self.next_doc_id, path, text, crlf, encoding, self.settings.tab_size);
+        self.tabs.push(Tab::File(doc));
         self.next_doc_id += 1;
         self.prime_editorconfig(path.to_owned());
     }
@@ -1699,7 +1686,7 @@ impl App {
         if let Some(d) = self.tabs.iter().find_map(|tab| match tab {
             Tab::Diff(d)
                 if d.hunks_stale
-                    || ((d.inline || d.live.is_none())
+                    || ((d.inline || !d.live.as_ref().is_some_and(|live| live.editable()))
                         && d.ignore_eol != self.settings.diff_ignore_eol
                         && !matches!(d.source, DiffSource::Commit)) =>
             {
@@ -1749,7 +1736,7 @@ impl App {
                             '?' | 'A' => Some(String::new()),
                             _ => vcs.diff_base(repo, &change.path),
                         };
-                        live = base.map(|base| Box::new(diff_edit::LiveDiff::new(base, Some(disk))));
+                        live = base.map(|base| Box::new(diff_edit::LiveDiff::new(&path, base, Some(disk))));
                     }
                     (diff.text, diff.only_line_endings)
                 }
@@ -1760,16 +1747,15 @@ impl App {
                 DiffSource::Commit => (String::new(), false),
             };
             let mut tab = DiffTab::new(title, path, &text, source, ignore_eol, only_line_endings);
-            if !first_change {
-                tab.jump = None;
-            }
-            if let Some(live) = &mut live {
-                live.first_change = first_change;
-            }
-            if live.is_none() && tab.source.git_hunks().is_some() && !tab.blocks.is_empty() {
+            if live.is_none() && tab.source.git_hunks().is_some() && tab.has_changes() {
                 tab.hunk_snapshot = Some(Arc::from(text));
             }
-            tab.live = live;
+            if live.is_some() {
+                tab.live = live;
+            }
+            if let Some(live) = &mut tab.live {
+                live.first_change = first_change;
+            }
             Ok((Tab::Diff(Box::new(tab)), refresh))
         }));
     }
@@ -1889,11 +1875,47 @@ impl App {
 
     fn go_to_definition(&mut self, char_idx: usize, ctx: &egui::Context) {
         let Some(Tab::File(doc)) = self.tabs.get(self.active) else { return };
-        let (path, text, ext, from) = (doc.path.clone(), doc.text.clone(), doc.ext(), doc.cursor);
+        let (path, text, from) = (doc.path.clone(), doc.text.clone(), doc.cursor);
         let revision = (doc.id, doc.version);
+        self.request_definition(path, text, revision, char_idx, Some(from), false, ctx);
+    }
+
+    /// Ctrl/Cmd+click in read-only text: `text` is a version of `path` (a side of a
+    /// comparison, a patch). The file's language server answers when `text` is what an open
+    /// tab of the file holds; otherwise a text search over the project (the file included,
+    /// as it is now) does, so the server never sees another version of the file.
+    fn go_to_definition_in(&mut self, path: &Path, text: &str, char_idx: usize, ctx: &egui::Context) {
+        let open = self.tabs.iter().find_map(|tab| match tab {
+            Tab::File(doc) if doc.path == path && doc.text == text => Some((doc.id, doc.version)),
+            _ => None,
+        });
+        let (revision, snapshot) = match open {
+            Some(revision) => (revision, false),
+            None => ((u64::MAX, 0), true),
+        };
+        self.request_definition(path.to_path_buf(), text.to_owned(), revision, char_idx, None, snapshot, ctx);
+    }
+
+    /// Looks up the definition at `char_idx` of `text` (the contents of `path`, or another
+    /// version of it with `snapshot`) in the background; `from` (a char index in `path`) is
+    /// where Go back returns to.
+    #[allow(clippy::too_many_arguments)]
+    fn request_definition(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        revision: lsp::Revision,
+        char_idx: usize,
+        from: Option<usize>,
+        snapshot: bool,
+        ctx: &egui::Context,
+    ) {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         let Some((_, word)) = goto::word_at(&text, char_idx) else { return };
         // Ignored folders get no language server and are never a source of definitions.
-        let client = (!self.path_is_ignored(&path)).then(|| self.launch_server(&ext, true)).flatten();
+        let client = (!snapshot && !self.path_is_ignored(&path))
+            .then(|| self.launch_server(&ext, true))
+            .flatten();
         self.lsp.install_check = client.as_ref().map(|client| (ext, client.clone()));
         // Without a project, the text-search fallback only looks at the current file.
         let project = self.root.clone();
@@ -1910,6 +1932,7 @@ impl App {
             char_idx,
             client,
             revision,
+            snapshot,
         };
         let (tx, rx) = channel();
         ctx.request_repaint();
@@ -1919,7 +1942,10 @@ impl App {
             ctx.request_repaint();
         });
         self.goto_rx = Some(rx);
-        self.push_nav((path, from));
+        self.goto_pushed = from.is_some();
+        if let Some(from) = from {
+            self.push_nav((path, from));
+        }
         self.message = format!("Finding definition of `{word}`…");
     }
 
@@ -1947,7 +1973,9 @@ impl App {
                 self.open_at(&target.path, target.line, target.cols);
             }
             goto::Outcome::NotFound(msg) => {
-                self.nav_back.pop();
+                if self.goto_pushed {
+                    self.nav_back.pop();
+                }
                 self.message = msg;
             }
         }
@@ -2046,7 +2074,7 @@ impl App {
         }
         self.reconfigure_ignored_servers();
         self.code_navigation_ignored_changed();
-        if self.goto_rx.take().is_some() {
+        if self.goto_rx.take().is_some() && self.goto_pushed {
             self.nav_back.pop();
         }
         self.start_search(ctx);
@@ -3281,9 +3309,10 @@ impl App {
         let mut open_path = None;
         let mut goto_at = None;
         let mut editor_out = None;
-        let mut diff_hunk = None;
         let mut disk_action = None;
         let mut view_memory = false;
+        let mut stash_definition = None;
+        let mut large_definition = None;
         // Diagnostics of the active file, for squiggles (collected before borrowing the tab).
         let diags = self.squiggles_for(active, ui.visuals());
         // The completion popup takes its keys before the editor sees them.
@@ -3303,8 +3332,8 @@ impl App {
             Some(Tab::File(doc)) => self.repo_of(&doc.path).map(|(_, vcs)| vcs),
             _ => None,
         };
-        if self.is_live_diff(active) {
-            open_path = self.live_diff_ui(ui, active);
+        if matches!(self.tabs.get(active), Some(Tab::Diff(_))) {
+            open_path = self.diff_tab_ui(ui, active);
             self.refresh_diff();
         } else {
             match &mut self.tabs[active] {
@@ -3362,69 +3391,22 @@ impl App {
                     editor_out = Some(out);
                     self.find.after_editor(ui, doc);
                 }
-                Tab::Diff(d) => {
-                    let immutable = matches!(d.source, DiffSource::Commit);
-                    let mut ignore_eol = if immutable { d.ignore_eol } else { self.settings.diff_ignore_eol };
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("{} Open file", ic::ARROW_SQUARE_OUT)).clicked() {
-                            open_path = Some(d.path.clone());
-                        }
-                        ui.separator();
-                        if ui.selectable_label(!d.inline, format!("{} Side by side", ic::COLUMNS)).clicked() {
-                            d.inline = false;
-                        }
-                        if ui.selectable_label(d.inline, format!("{} Inline", ic::ROWS)).clicked() {
-                            d.inline = true;
-                        }
-                        if !immutable {
-                            ui.checkbox(&mut ignore_eol, "Ignore line endings");
-                        }
-                        diff_navigation(ui, d);
-                    });
-                    // Ctrl+F: find in the comparison.
-                    let mut inline_jump = None;
-                    if let Some(find) = d.find.as_mut() {
-                        if d.inline {
-                            find.update(true, d.lines.iter().map(|l| (None, Some(l.as_str()))));
-                        } else {
-                            find.update(
-                                false,
-                                d.sbs
-                                    .rows
-                                    .iter()
-                                    .map(|r| (r.left.as_ref().map(|s| s.text.as_str()), r.right.as_ref().map(|s| s.text.as_str()))),
-                            );
-                        }
-                        let (close, show) = find.bar(ui, d.top_row);
-                        if close {
-                            d.find = None;
-                        } else if let Some(row) = show {
-                            if d.inline {
-                                inline_jump = Some(row);
-                            } else {
-                                d.jump = Some(row);
-                            }
-                        }
+                Tab::Diff(_) => {} // diff_tab_ui
+                Tab::Large(v) => {
+                    if let Some((text, idx)) = large_view(ui, v) {
+                        large_definition = Some((v.path.clone(), text, idx));
                     }
-                    if !immutable && ignore_eol != self.settings.diff_ignore_eol {
-                        self.run_command(Command::ToggleSetting(Setting::DiffIgnoreEol));
-                    } else if d.hunks_stale || d.ignore_eol != ignore_eol {
-                        ui.weak("Loading diff…");
-                    } else if d.only_line_endings {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| ui.weak("Only line endings differ"));
-                    } else if d.inline {
-                        diff_view(ui, &d.lines, "diff", d.find.as_ref(), inline_jump);
-                    } else {
-                        diff_hunk = side_by_side_view(ui, d, self.settings.themes.active(ui.visuals().dark_mode), self.bg_task.is_some());
-                    }
-                    self.refresh_diff();
                 }
-                Tab::Large(v) => large_view(ui, v),
                 Tab::Hex(v) => v.show(ui),
                 Tab::Settings => self.settings_tab(ui),
                 Tab::FileHistory(v) => v.show(ui, self.settings.diff_ignore_eol),
-                Tab::Stash(view) => view.show(ui, self.settings.themes.active(ui.visuals().dark_mode)),
+                Tab::Stash(view) => {
+                    let cx = commit_view::ViewCx {
+                        settings: &self.settings,
+                        highlights: &self.highlights,
+                    };
+                    stash_definition = view.show(ui, &cx);
+                }
                 Tab::Graph => {
                     let Some(graph) = &self.graph else {
                         ui.label(if self.graph_rx.is_some() {
@@ -3436,6 +3418,7 @@ impl App {
                     };
                     let mut clicked = None;
                     let mut action = None;
+                    let mut definition = None;
                     let menu = self.vcs.map(|vcs| graph_menu::GraphMenu {
                         vcs,
                         status: &self.status,
@@ -3452,8 +3435,11 @@ impl App {
                             // The selection can outlive a shorter, reloaded history: never index blindly.
                             let commit = self.graph_sel.and_then(|row| graph.commits.get(row));
                             if let (Some(commit), Some(repo), Some(vcs)) = (commit, &self.repo, self.vcs) {
-                                self.graph_detail
-                                    .show(ui, commit, repo, vcs, self.settings.themes.active(ui.visuals().dark_mode));
+                                let cx = commit_view::ViewCx {
+                                    settings: &self.settings,
+                                    highlights: &self.highlights,
+                                };
+                                definition = self.graph_detail.show(ui, commit, repo, vcs, &cx);
                             } else {
                                 ui.colored_label(secondary_text_color(ui.visuals()), "Select a commit to see its details.");
                             }
@@ -3470,6 +3456,9 @@ impl App {
                     if clicked.is_some() && clicked != self.graph_sel {
                         self.graph_sel = clicked;
                         ui.ctx().request_repaint();
+                    }
+                    if let Some((path, text, idx)) = definition {
+                        self.go_to_definition_in(&path, &text, idx, ui.ctx());
                     }
                     if let Some(action) = action {
                         self.handle_graph_action(action);
@@ -3495,11 +3484,11 @@ impl App {
             }
             self.sync_markdown_preview(active, out);
         }
-        if let Some(hunk) = diff_hunk {
-            self.apply_diff_hunk(active, hunk);
-        }
         if let Some(idx) = goto_at {
             self.go_to_definition(idx, ui.ctx());
+        }
+        if let Some((path, text, idx)) = stash_definition.or(large_definition) {
+            self.go_to_definition_in(&path, &text, idx, ui.ctx());
         }
     }
 
@@ -4228,7 +4217,8 @@ fn editor(
         current_line: settings.highlight_line,
         indent: &doc.indent,
         comment: doc.comment,
-        minimap: settings.minimap,
+        // Comparisons keep the room for the text: only the editable working copy has one.
+        minimap: settings.minimap && !(pane == 3 && doc.read_only),
         bracket_colors: settings.bracket_colors,
         sticky_scroll: settings.sticky_scroll && pane != 3,
         sticky_control_flow: settings.sticky_control_flow,
@@ -4236,7 +4226,7 @@ fn editor(
         wrap: settings.word_wrap,
         sticky_shown: settings.sticky_shown,
         navigation_menu: pane != 3,
-        read_only: false,
+        read_only: doc.read_only,
     };
     // Diagnostics: (line, char col) pairs to byte ranges.
     let squiggles: Vec<(std::ops::Range<usize>, Color32)> = {
@@ -4275,6 +4265,8 @@ fn editor(
         line_bg: &[],
         gutter: &gutter_marks,
         button: None,
+        skip: &[],
+        char_bg: &[],
     });
     let semantic = if opts.highlight && settings.semantic_highlighting {
         doc.lsp.align(&doc.text, doc.version);
@@ -4293,6 +4285,8 @@ fn editor(
         symbol_marks: doc.lsp.marks_for(doc.version),
         semantic,
         highlights,
+        skip: decorations.skip,
+        char_bg: decorations.char_bg,
     };
     let before = doc.version;
     let out = editor::show(ui, id, &mut doc.ed, &mut doc.text, &mut doc.version, &mut doc.hl, &opts, &extras);
@@ -4328,7 +4322,8 @@ fn editor(
 }
 
 /// The read-only viewer for very large files: line numbers, find, go to line.
-fn large_view(ui: &mut egui::Ui, v: &mut crate::large::Viewer) {
+/// The read-only viewer of a very large file. Returns a Ctrl/Cmd+click: (line text, char index).
+fn large_view(ui: &mut egui::Ui, v: &mut crate::large::Viewer) -> Option<(String, usize)> {
     let ctx = ui.ctx().clone();
     if let Some(rx) = &v.find_rx
         && let Ok(found) = rx.try_recv()
@@ -4353,6 +4348,14 @@ fn large_view(ui: &mut egui::Ui, v: &mut crate::large::Viewer) {
         }
         ui.separator();
         let r = ui.add(egui::TextEdit::singleline(&mut v.query).hint_text("Find").desired_width(180.0));
+        // Ctrl+F: here, with the selection (on one line) as the query.
+        if std::mem::take(&mut v.focus_find) {
+            if let Some(text) = v.selected_text().filter(|t| !t.contains('\n')) {
+                v.query = text;
+                v.start_find(&ctx);
+            }
+            r.request_focus();
+        }
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             v.start_find(&ctx);
         }
@@ -4399,24 +4402,98 @@ fn large_view(ui: &mut egui::Ui, v: &mut crate::large::Viewer) {
         // A few lines of context above the target.
         area = area.vertical_scroll_offset(l.saturating_sub(3) as f32 * row_h);
     }
-    area.show_rows(ui, row_h, lines, |ui, range| {
+    // Lines: selectable (drag, Shift+click, double-click a word; Ctrl/Cmd+C copies) and
+    // Ctrl/Cmd+click goes to the definition of the word.
+    let focus_id = ui.make_persistent_id(("large-selection", &v.path));
+    let (pressed, down, pointer, mods, double) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.modifiers,
+            i.pointer.button_double_clicked(egui::PointerButton::Primary),
+        )
+    });
+    let sel_color = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
+    let gutter_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * (digits as f32 + 2.0);
+    let mut goto = None;
+    let mut sel = v.sel;
+    let out = area.show_rows(ui, row_h, lines, |ui, range| {
         v.request(range.clone(), &ctx);
+        let min_w = ui.available_width();
         for l in range {
             let text = v.line(l).unwrap_or("");
-            let mut job = egui::text::LayoutJob::default();
-            job.append(
-                &format!("{:>digits$}  ", l + 1),
-                0.0,
-                egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+            let galley = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), ui.visuals().text_color()));
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(min_w.max(gutter_w + galley.size().x + 20.0), row_h),
+                egui::Sense::hover(),
             );
-            job.append(text, 0.0, egui::TextFormat::simple(font.clone(), ui.visuals().text_color()));
-            let r = ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
             if current == Some(l) {
-                ui.painter()
-                    .rect_filled(r.rect, 2.0, ui.visuals().warn_fg_color.gamma_multiply(0.15));
+                ui.painter().rect_filled(rect, 2.0, ui.visuals().warn_fg_color.gamma_multiply(0.15));
             }
+            ui.painter().text(
+                rect.left_top(),
+                egui::Align2::LEFT_TOP,
+                format!("{:>digits$}  ", l + 1),
+                font.clone(),
+                ui.visuals().weak_text_color(),
+            );
+            let origin = egui::pos2(rect.left() + gutter_w, rect.top());
+            let char_at = |p: egui::Pos2| galley.cursor_from_pos(p - origin).index.0;
+            if let Some(p) = pointer.filter(|p| rect.contains(*p) && ui.is_rect_visible(rect)) {
+                let at = (l, char_at(p));
+                if pressed {
+                    ui.memory_mut(|m| m.request_focus(focus_id));
+                    if mods.command {
+                        goto = Some((text.to_owned(), at.1));
+                        sel = None;
+                    } else if mods.shift
+                        && let Some((anchor, _)) = sel
+                    {
+                        sel = Some((anchor, at));
+                    } else {
+                        sel = Some((at, at));
+                    }
+                } else if double {
+                    let chars: Vec<char> = text.chars().collect();
+                    let word = |c: &char| c.is_alphanumeric() || *c == '_';
+                    let start = (0..at.1.min(chars.len()))
+                        .rev()
+                        .take_while(|&i| word(&chars[i]))
+                        .last()
+                        .unwrap_or(at.1);
+                    let end = (at.1..chars.len()).take_while(|&i| word(&chars[i])).last().map_or(at.1, |i| i + 1);
+                    sel = Some(((l, start), (l, end)));
+                } else if down && let Some((anchor, _)) = sel {
+                    sel = Some((anchor, at));
+                }
+            }
+            if let Some((a, b)) = sel {
+                let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                if (start.0..=end.0).contains(&l) && start != end {
+                    let len = text.chars().count();
+                    let from = if l == start.0 { start.1.min(len) } else { 0 };
+                    let to = if l == end.0 { end.1.min(len) } else { len };
+                    let x = |c: usize| galley.pos_from_cursor(egui::text::CCursor::new(c)).min.x;
+                    let x1 = x(to) + if l < end.0 { 6.0 } else { 0.0 };
+                    let band = egui::Rect::from_x_y_ranges(origin.x + x(from)..=origin.x + x1, rect.y_range());
+                    ui.painter().rect_filled(band, 0.0, sel_color);
+                }
+            }
+            ui.painter().galley(origin, galley, ui.visuals().text_color());
         }
     });
+    if pressed && pointer.is_some_and(|p| !out.inner_rect.contains(p)) {
+        sel = None; // a click elsewhere drops the selection
+    }
+    v.sel = sel;
+    if ui.memory(|m| m.focused() == Some(focus_id))
+        && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+        && let Some(text) = v.selected_text()
+    {
+        ui.ctx().copy_text(text);
+    }
+    goto
 }
 
 /// What the editor reports back to the app each frame.
@@ -4432,56 +4509,6 @@ pub(super) struct EditorOut {
     focused: bool,
     /// First visible line (fractional), for syncing two panes.
     top_line: f32,
-}
-
-fn diff_view(ui: &mut egui::Ui, lines: &[String], id: &str, find: Option<&diff_find::DiffFind>, jump: Option<usize>) {
-    let dark = ui.visuals().dark_mode;
-    let (add, del, hunk) = if dark {
-        (
-            Color32::from_rgb(0x8b, 0xd5, 0x8b),
-            Color32::from_rgb(0xf0, 0x80, 0x80),
-            Color32::from_rgb(0x7f, 0xb4, 0xf0),
-        )
-    } else {
-        (
-            Color32::from_rgb(0x1a, 0x7f, 0x37),
-            Color32::from_rgb(0xcf, 0x22, 0x2e),
-            Color32::from_rgb(0x09, 0x69, 0xda),
-        )
-    };
-    let font = fonts::editor_font(ui.style());
-    let row_h = ui.fonts_mut(|f| f.row_height(&font));
-    let mut area = egui::ScrollArea::both().id_salt(id).auto_shrink([false, false]);
-    if let Some(row) = jump {
-        area = area.vertical_scroll_offset(row.saturating_sub(3) as f32 * (row_h + ui.spacing().item_spacing.y));
-    }
-    area.show_rows(ui, row_h, lines.len(), |ui, range| {
-        let first = range.start;
-        for (offset, line) in lines[range].iter().enumerate() {
-            let row = first + offset;
-            let mut t = RichText::new(line).font(font.clone());
-            if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") || line.starts_with("commit ") {
-                t = t.strong();
-            } else if line.starts_with('+') {
-                t = t.color(add);
-            } else if line.starts_with('-') {
-                t = t.color(del);
-            } else if line.starts_with("@@") {
-                t = t.color(hunk);
-            }
-            let label = ui.add(egui::Label::new(t).extend());
-            if let Some(find) = find {
-                let galley = ui.fonts_mut(|f| f.layout_no_wrap(line.clone(), font.clone(), Color32::WHITE));
-                diff_find::paint_hits(
-                    &ui.painter_at(ui.clip_rect()),
-                    &galley,
-                    label.rect.min,
-                    label.rect.y_range(),
-                    find.on(row, false),
-                );
-            }
-        }
-    });
 }
 
 /// The language key for a path: its extension, or the file name (Makefile, Dockerfile, …).
@@ -4647,262 +4674,47 @@ fn diff_colors(dark: bool) -> (Color32, Color32) {
 /// Two synchronized panes: old file on the left, new on the right.
 /// Previous / next change, "change N of M" (side by side only) and the +/− counts,
 /// for a diff tab's toolbar and the history's commit view.
-fn diff_navigation(ui: &mut egui::Ui, d: &mut DiffTab) {
-    if !d.inline && !d.blocks.is_empty() {
-        ui.separator();
-        let n = d.blocks.len();
-        if icon_button(ui, ic::ARROW_UP).on_hover_text("Previous change").clicked() {
-            d.move_change(false);
-        }
-        if icon_button(ui, ic::ARROW_DOWN).on_hover_text("Next change").clicked() {
-            d.move_change(true);
-        }
-        ui.weak(format!("change {} of {n}", d.current_change() + 1));
-    }
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.colored_label(diff_colors(ui.visuals().dark_mode).1, format!("−{}", d.removed));
-        ui.colored_label(diff_colors(ui.visuals().dark_mode).0, format!("+{}", d.added));
-    });
+/// The "Changes only" switch of a comparison's toolbar (only the changes and the lines
+/// around them, or the whole file).
+fn changes_only_switch(ui: &mut egui::Ui, changes_only: &mut bool) {
+    ui.checkbox(changes_only, "Changes only").on_hover_text(format!(
+        "Hide unchanged lines more than {} lines away from a change",
+        crate::diff::CONTEXT
+    ));
 }
 
-/// Where a side's text is drawn (right of its line numbers).
-fn text_clip_of(half: egui::Rect, gutter: f32) -> egui::Rect {
-    egui::Rect::from_min_max(egui::pos2(half.left() + gutter, half.top()), half.max)
+/// Share of the width the left side of a side-by-side comparison takes (all comparisons
+/// share it, and it is kept across restarts).
+fn diff_split(ui: &egui::Ui) -> f32 {
+    ui.data_mut(|d| *d.get_persisted_mut_or(egui::Id::unique("diff-split"), 0.5))
 }
 
-/// The selection band of one row, clipped to the text area.
-fn painter_sel(ui: &egui::Ui, clip: egui::Rect, origin: egui::Pos2, x0: f32, x1: f32, half: egui::Rect, color: Color32) {
-    let band = egui::Rect::from_x_y_ranges(origin.x + x0..=origin.x + x1, half.y_range());
-    ui.painter_at(clip).rect_filled(band, 0.0, color);
-}
+/// Half the width of the strip around the divider that can be dragged.
+const SPLIT_GRAB: f32 = 4.0;
 
-fn side_by_side_view(ui: &mut egui::Ui, d: &mut DiffTab, palette: &crate::theme::Palette, busy: bool) -> Option<crate::diff::Hunk> {
-    use crate::diff::Kind;
-    use egui::text::CCursor;
-    if let Some(note) = &d.sbs.note {
-        ui.add_space(20.0);
-        ui.vertical_centered(|ui| ui.weak(note));
-        return None;
-    }
-    let dark = ui.visuals().dark_mode;
-    let a = if dark { 38 } else { 34 };
-    let (add_bg, del_bg) = (
-        Color32::from_rgba_unmultiplied(60, 180, 90, a),
-        Color32::from_rgba_unmultiplied(220, 70, 70, a),
+/// The divider between the two sides at `x`, spanning `ys`: dragging it moves it within
+/// `across` (the width both sides share), a double click centers it. True while held or hovered.
+fn split_handle(ui: &egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, x: f32, ys: egui::Rangef, across: egui::Rangef) -> bool {
+    let rect = egui::Rect::from_x_y_ranges(x - SPLIT_GRAB..=x + SPLIT_GRAB, ys);
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique("diff-split-handle").with(salt),
+        egui::Sense::click_and_drag(),
     );
-    let (add_hl, del_hl) = (
-        Color32::from_rgba_unmultiplied(60, 180, 90, a * 3),
-        Color32::from_rgba_unmultiplied(220, 70, 70, a * 3),
-    );
-    let empty_bg = ui.visuals().faint_bg_color;
-    let weak = ui.visuals().weak_text_color();
-    if d.highlighted_dark != dark {
-        d.highlighted.clear();
-        d.highlighted_dark = dark;
+    let active = resp.hovered() || resp.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
     }
-    let plain = palette.color(crate::theme::Part::Foreground);
-    let font = fonts::editor_font(ui.style());
-    let row_h = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
-    let gutter = ui.fonts_mut(|f| f.glyph_width(&font, '0')) * 6.0;
-
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let mut area = egui::ScrollArea::vertical().id_salt("sbs").auto_shrink([false, false]);
-    let jump = d.jump.take();
-    if let Some(row) = jump {
-        area = area.vertical_scroll_offset(row.saturating_sub(3) as f32 * row_h);
-    }
-    let mut widest = 0.0f32;
-    let mut half_w = 0.0f32;
-    // Selection (read-only): press starts it on one side, dragging extends it.
-    let focus_id = ui.make_persistent_id("sbs-selection");
-    let (pressed, down, pointer) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
-    let mut sel = d.sel;
-    let mut action = None;
-    let hunk_button = d.hunk_snapshot.as_ref().and_then(|_| d.source.git_hunks()).map(|(_, staged)| {
-        if staged {
-            (ic::MINUS, "Unstage hunk")
-        } else {
-            (ic::PLUS, "Stage hunk")
-        }
-    });
-    let sel_color = ui.visuals().selection.bg_fill.gamma_multiply(0.6);
-    let out = area.show_rows(ui, row_h, d.sbs.rows.len(), |ui, range| {
-        let full = ui.available_width();
-        half_w = (full - 1.0) / 2.0;
-        let first = range.start;
-        for (offset, row) in d.sbs.rows[range].iter().enumerate() {
-            let index = first + offset;
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(full, row_h), egui::Sense::hover());
-            if let Kind::Gap(n) = row.kind {
-                ui.painter().rect_filled(rect, 0.0, empty_bg);
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    format!("⋯ {n} unchanged lines"),
-                    egui::FontId::proportional(12.0),
-                    weak,
-                );
-                continue;
-            }
-            let button = hunk_button
-                .and_then(|label| d.blocks.binary_search(&index).ok().map(|block| (block, label)))
-                .map(|(block, label)| {
-                    let button_rect = egui::Rect::from_min_size(egui::pos2(rect.right() - 24.0, rect.top()), egui::vec2(24.0, row_h));
-                    (block, label, button_rect)
-                });
-            for (side, is_left) in [(&row.left, true), (&row.right, false)] {
-                let half = if is_left {
-                    egui::Rect::from_min_size(rect.min, egui::vec2(half_w, row_h))
-                } else {
-                    egui::Rect::from_min_size(egui::pos2(rect.min.x + half_w + 1.0, rect.min.y), egui::vec2(half_w, row_h))
-                };
-                let painter = ui.painter_at(half);
-                let Some(side) = side else {
-                    painter.rect_filled(half, 0.0, empty_bg);
-                    continue;
-                };
-                let (bg, hl) = match (row.kind, is_left) {
-                    (Kind::Removed | Kind::Changed, true) => (Some(del_bg), del_hl),
-                    (Kind::Added | Kind::Changed, false) => (Some(add_bg), add_hl),
-                    _ => (None, add_hl),
-                };
-                if let Some(bg) = bg {
-                    painter.rect_filled(half, 0.0, bg);
-                }
-                painter.text(
-                    egui::pos2(half.left() + gutter - 8.0, half.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    side.line.to_string(),
-                    font.clone(),
-                    weak,
-                );
-                // Highlighted once per cell, with the editor's grammars and colors (plain until they load).
-                let spans = match d.highlighted.entry((index, is_left)) {
-                    std::collections::hash_map::Entry::Occupied(e) => Some(&*e.into_mut()),
-                    std::collections::hash_map::Entry::Vacant(e) => highlight::line_spans(&side.text, &d.lang, dark).map(|s| &*e.insert(s)),
-                };
-                let mut job = egui::text::LayoutJob::default();
-                job.wrap.max_width = f32::INFINITY;
-                let mut pos = 0;
-                let push = |job: &mut egui::text::LayoutJob, range: std::ops::Range<usize>, color: Color32, italics: bool| {
-                    if range.start < range.end {
-                        let format = egui::TextFormat {
-                            font_id: font.clone(),
-                            color,
-                            italics,
-                            ..Default::default()
-                        };
-                        job.append(&side.text[range], 0.0, format);
-                    }
-                };
-                for span in spans.into_iter().flatten() {
-                    push(&mut job, pos..span.range.start, plain, false);
-                    push(&mut job, span.range.clone(), span.color(palette), span.italics);
-                    pos = span.range.end;
-                }
-                push(&mut job, pos..side.text.len(), plain, false);
-                let galley = ui.fonts_mut(|f| f.layout_job(job));
-                widest = widest.max(galley.size().x);
-                let mut text_clip = text_clip_of(half, gutter);
-                if !is_left && let Some((_, _, button_rect)) = button {
-                    text_clip.max.x = text_clip.max.x.min(button_rect.min.x);
-                }
-                let painter = ui.painter_at(text_clip);
-                let origin = egui::pos2(half.left() + gutter - d.hscroll, half.center().y - galley.size().y / 2.0);
-                // Pointer on this side's text: start or extend the selection.
-                if let Some(p) =
-                    pointer.filter(|p| half.contains(*p) && button.is_none_or(|(_, _, r)| !r.contains(*p)) && ui.is_rect_visible(half))
-                {
-                    let at = (index, galley.cursor_from_pos(p - origin).index.0);
-                    if pressed {
-                        sel = Some((is_left, at, at));
-                        ui.memory_mut(|m| m.request_focus(focus_id));
-                    } else if down && let Some((left, anchor, _)) = sel.filter(|s| s.0 == is_left) {
-                        sel = Some((left, anchor, at));
-                    }
-                }
-                if let Some((_, a, b)) = sel.filter(|s| s.0 == is_left) {
-                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
-                    if (start.0..=end.0).contains(&index) && start != end {
-                        let len = side.text.chars().count();
-                        let from = if index == start.0 { start.1 } else { 0 };
-                        let to = if index == end.0 { end.1 } else { len };
-                        let x0 = galley.pos_from_cursor(CCursor::new(from)).min.x;
-                        let x1 = galley.pos_from_cursor(CCursor::new(to.min(len))).min.x + if index < end.0 { 6.0 } else { 0.0 };
-                        painter_sel(ui, text_clip_of(half, gutter), origin, x0, x1, half, sel_color);
-                    }
-                }
-                if let Some(r) = side.hl.as_ref().filter(|r| !r.is_empty()) {
-                    let x0 = galley.pos_from_cursor(CCursor::new(r.start)).min.x;
-                    let x1 = galley.pos_from_cursor(CCursor::new(r.end)).min.x;
-                    painter.rect_filled(egui::Rect::from_x_y_ranges(origin.x + x0..=origin.x + x1, half.y_range()), 2.0, hl);
-                }
-                if let Some(find) = &d.find {
-                    diff_find::paint_hits(&painter, &galley, origin, half.y_range(), find.on(index, is_left));
-                }
-                painter.galley(origin, galley, ui.visuals().text_color());
-            }
-            ui.painter().vline(
-                rect.min.x + half_w + 0.5,
-                rect.y_range(),
-                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            );
-            if let Some((block, (icon, label), button_rect)) = button {
-                let mut builder = egui::UiBuilder::new()
-                    .id_salt(("hunk", block))
-                    .max_rect(button_rect)
-                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown));
-                if busy {
-                    builder = builder.disabled();
-                }
-                if ui
-                    .new_child(builder)
-                    .add(egui::Button::new(icon).small().min_size(button_rect.size()))
-                    .on_hover_text(label)
-                    .clicked()
-                {
-                    action = Some(block);
-                }
-            }
-        }
-    });
-    let top_row = (out.state.clamped_offset().y / row_h) as usize;
-    if top_row != d.top_row && jump.is_none() {
-        d.change_cursor = None;
-    }
-    d.top_row = top_row;
-    // Ctrl/Cmd+C copies the selected lines of that side.
-    if let Some((left, a, b)) = sel
-        && a != b
-        // Ctrl/Cmd+C is ours unless a text field (or the editor) has the focus.
-        && ui.memory(|m| m.focused().is_none_or(|id| id == focus_id))
-        && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+    let set = |ratio: f32| ui.data_mut(|d| d.insert_persisted(egui::Id::unique("diff-split"), ratio.clamp(0.1, 0.9)));
+    if resp.double_clicked() {
+        set(0.5);
+    } else if resp.dragged()
+        && let Some(p) = resp.interact_pointer_pos()
+        && across.span() > 0.0
     {
-        let (start, end) = if a <= b { (a, b) } else { (b, a) };
-        let mut text = Vec::new();
-        for index in start.0..=end.0 {
-            let Some(row) = d.sbs.rows.get(index) else { break };
-            let Some(side) = (if left { &row.left } else { &row.right }) else {
-                continue;
-            };
-            let chars: Vec<char> = side.text.chars().collect();
-            let from = if index == start.0 { start.1.min(chars.len()) } else { 0 };
-            let to = if index == end.0 { end.1.min(chars.len()) } else { chars.len() };
-            text.push(chars[from.min(to)..to].iter().collect::<String>());
-        }
-        ui.ctx().copy_text(text.join("\n"));
+        set((p.x - across.min) / across.span());
     }
-    if pressed && pointer.is_some_and(|p| !out.inner_rect.contains(p)) {
-        sel = None; // a click elsewhere drops the selection
-    }
-    d.sel = sel;
-    // Horizontal scrolling moves both sides together.
-    if ui.rect_contains_pointer(out.inner_rect) {
-        let dx = ui.input(|i| i.smooth_scroll_delta.x);
-        let max = (widest - (half_w - gutter) + 20.0).max(0.0);
-        d.hscroll = (d.hscroll - dx).clamp(0.0, max);
-    }
-    action.map(|block| d.sbs.blocks[block].1.clone())
+    active
 }
 
 enum RowAction {
@@ -5274,7 +5086,9 @@ fn disk_changed_bar(ui: &mut egui::Ui, doc: &Doc) -> Option<DiskAction> {
 
 /// Unified diff from the disk version to the editor text, as `DiffTab` shows it.
 fn disk_vs_editor(path: &Path, disk: &str, editor: &str, ignore_eol: bool) -> (String, bool) {
-    let hunks = crate::diff::unified_hunks(disk, editor, ignore_eol, 3, str::to_owned);
+    // The whole file as context: the comparison shows both sides in full.
+    let context = disk.lines().count().max(editor.lines().count());
+    let hunks = crate::diff::unified_hunks(disk, editor, ignore_eol, context, str::to_owned);
     if hunks.is_empty() {
         return (hunks, disk != editor);
     }
@@ -5578,22 +5392,6 @@ mod tests {
                 .0
                 .contains("No newline at end of file")
         );
-    }
-
-    #[test]
-    fn side_by_side_selection_uses_lines_from_the_selected_side() {
-        let mut tab = super::DiffTab::new(
-            "test".into(),
-            "file.txt".into(),
-            "@@ -1,3 +1 @@\n-one\n-two\n same\n",
-            super::DiffSource::Commit,
-            false,
-            false,
-        );
-        tab.sel = Some((true, (1, 0), (2, 0)));
-        assert_eq!(tab.selected_hunk(), Some(crate::diff::Hunk { old: 1..2, new: 0..0 }));
-        tab.sel = Some((true, (0, 0), (2, 0)));
-        assert_eq!(tab.selected_hunk(), Some(crate::diff::Hunk { old: 0..2, new: 0..0 }));
     }
 
     #[test]

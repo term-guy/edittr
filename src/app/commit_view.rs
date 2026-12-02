@@ -1,7 +1,11 @@
-use super::{DiffSource, DiffTab, background, diff_colors, diff_navigation, diff_view, receive, side_by_side_view};
+use super::diff_edit::{Goto, PaneCx, read_only_comparison};
+use super::find::Find;
+use super::{DiffSource, DiffTab, background, diff_colors, receive};
+use crate::editor::highlights::Highlight;
 use crate::git::{self, Commit};
 use crate::graph::{primary_text_color, secondary_text_color};
 use crate::icons as ic;
+use crate::settings::Settings;
 use crate::tree::{self, Row};
 use crate::vcs::Vcs;
 use eframe::egui::{self, RichText};
@@ -149,7 +153,20 @@ pub(super) struct CommitView {
     // Most recent selection first. Bound the retained parsed patches.
     diffs: VecDeque<(FileKey, LoadedDiff)>,
     inline: bool,
+    /// Show the whole file instead of only the changes (patches have the whole file).
+    full_file: bool,
+    /// Ctrl+F in the shown comparison.
+    find: Find,
 }
+
+/// What the views need from the app to show a comparison with the editor.
+pub(super) struct ViewCx<'a> {
+    pub(super) settings: &'a Settings,
+    pub(super) highlights: &'a [Highlight],
+}
+
+/// Ctrl/Cmd+click in a comparison: (the file, the text clicked in, char index).
+pub(super) type Definition = (PathBuf, String, usize);
 
 impl CommitView {
     /// The file list or a file's diff is still loading.
@@ -179,15 +196,24 @@ impl CommitView {
         error
     }
 
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, vcs: Vcs, palette: &crate::theme::Palette) {
-        self.show_detail(ui, commit, root, vcs, false, palette);
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, vcs: Vcs, cx: &ViewCx) -> Option<Definition> {
+        self.show_detail(ui, commit, root, vcs, false, cx)
     }
 
-    pub(super) fn show_stash(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, palette: &crate::theme::Palette) {
-        self.show_detail(ui, commit, root, Vcs::Git, true, palette);
+    pub(super) fn show_stash(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, cx: &ViewCx) -> Option<Definition> {
+        self.show_detail(ui, commit, root, Vcs::Git, true, cx)
     }
 
-    fn show_detail(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, vcs: Vcs, stash: bool, palette: &crate::theme::Palette) {
+    /// Ctrl+F: find in the shown comparison (its focused pane, or the inline patch).
+    pub(super) fn open_find(&mut self) {
+        if let Some((_, Ok(diff))) = self.diffs.front_mut()
+            && let Some(doc) = diff.find_target()
+        {
+            self.find.open_for(doc, false);
+        }
+    }
+
+    fn show_detail(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, vcs: Vcs, stash: bool, cx: &ViewCx) -> Option<Definition> {
         if self.hash != commit.hash {
             self.clear_selection();
             self.hash.clone_from(&commit.hash);
@@ -218,7 +244,7 @@ impl CommitView {
                     (hash, files)
                 }));
             }
-            return;
+            return None;
         };
         let files = match files {
             Ok(files) => files,
@@ -227,12 +253,12 @@ impl CommitView {
                 if ui.button("Retry").clicked() {
                     self.files = None;
                 }
-                return;
+                return None;
             }
         };
         if files.changes.is_empty() {
             ui.colored_label(secondary_text_color(ui.visuals()), "No changed files.");
-            return;
+            return None;
         }
 
         egui::Panel::left("commit_files")
@@ -241,12 +267,14 @@ impl CommitView {
             .size_range(100.0..=(ui.available_width() * 0.55).max(100.0))
             .show(ui, |ui| files.tree(ui, &self.hash));
 
-        egui::CentralPanel::no_frame().show(ui, |ui| self.show_diff(ui, commit, root, palette));
+        egui::CentralPanel::no_frame()
+            .show(ui, |ui| self.show_diff(ui, commit, root, cx))
+            .inner
     }
 
-    fn show_diff(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, palette: &crate::theme::Palette) {
-        let Some(Ok(files)) = &self.files else { return };
-        let Some(index) = files.selected else { return };
+    fn show_diff(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, cx: &ViewCx) -> Option<Definition> {
+        let Some(Ok(files)) = &self.files else { return None };
+        let index = files.selected?;
         let change = &files.changes[index];
         let (hash, parent) = match &files.untracked {
             Some((start, hash)) if index >= *start => (hash.as_str(), None),
@@ -260,30 +288,27 @@ impl CommitView {
             let entry = self.diffs.remove(cached).unwrap();
             self.diffs.push_front(entry);
         }
-        let loaded = cached.and_then(|_| self.diffs.front_mut()).and_then(|(_, diff)| diff.as_mut().ok());
-        let inline = &mut self.inline;
-        ui.horizontal(|ui| {
-            ui.selectable_value(inline, false, format!("{} Side by side", ic::COLUMNS));
-            ui.selectable_value(inline, true, format!("{} Inline", ic::ROWS));
-            ui.add(egui::Label::new(change.path.replace(['\n', '\r'], " ")).truncate())
-                .on_hover_text(&change.path);
-            // Previous / next change and the counts, like a diff tab.
-            if let Some(diff) = loaded {
-                diff.inline = *inline;
-                diff_navigation(ui, diff);
-            }
-        });
         if cached.is_some() {
             let (_, diff) = self.diffs.front_mut().unwrap();
             match diff {
                 Ok(diff) => {
-                    ui.push_id(key, |ui| {
-                        if self.inline {
-                            diff_view(ui, &diff.lines, "commit_patch", None, None);
-                        } else {
-                            side_by_side_view(ui, diff, palette, false);
-                        }
-                    });
+                    diff.inline = self.inline;
+                    let mut changes_only = !self.full_file;
+                    let mut pane_cx = PaneCx {
+                        settings: cx.settings,
+                        highlights: cx.highlights,
+                        find: &mut self.find,
+                        dialog_open: false,
+                    };
+                    let goto = ui
+                        .push_id(key, |ui| read_only_comparison(ui, diff, &mut changes_only, &mut pane_cx))
+                        .inner;
+                    self.inline = diff.inline;
+                    self.full_file = !changes_only;
+                    return match goto {
+                        Some(Goto::Text(text, idx)) => Some((diff.path.clone(), text, idx)),
+                        _ => None,
+                    };
                 }
                 Err(error) => {
                     ui.label(error.as_str());
@@ -301,7 +326,7 @@ impl CommitView {
                     let diff = load_diff(&root, svn_url, &hash, parent.as_deref(), &change).map(|patch| {
                         DiffTab::new(
                             change.path.clone(),
-                            PathBuf::from(&change.path),
+                            root.join(&change.path),
                             &patch,
                             DiffSource::Commit,
                             false,
@@ -312,6 +337,7 @@ impl CommitView {
                 }));
             }
         }
+        None
     }
 }
 
@@ -419,11 +445,26 @@ fn load_diff(root: &Path, svn_url: Option<url::Url>, hash: &str, parent: Option<
             .extend(change.path.split('/').filter(|part| !part.is_empty()));
         crate::svn::run(
             root,
-            &["diff", "--internal-diff", "-c", revision, "--", &format!("{url}@{revision}")],
+            &[
+                "diff",
+                "--internal-diff",
+                "-x",
+                "-U1000000",
+                "-c",
+                revision,
+                "--",
+                &format!("{url}@{revision}"),
+            ],
         )
     } else {
         let paths: Vec<_> = change.old_path.as_deref().into_iter().chain([change.path.as_str()]).collect();
-        git_patch(root, hash, parent, &["-p", "--no-textconv", "--submodule=short"], &paths)
+        git_patch(
+            root,
+            hash,
+            parent,
+            &["-p", "--unified=1000000", "--no-textconv", "--submodule=short"],
+            &paths,
+        )
     }
 }
 
@@ -510,7 +551,14 @@ pub(super) mod tests {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 260.0))),
                     ..Default::default()
                 },
-                |ui| detail.show(ui, &commit, Path::new("."), Vcs::Git, &crate::theme::Palette::defaults(true)),
+                |ui| {
+                    let settings = Settings::default();
+                    let cx = ViewCx {
+                        settings: &settings,
+                        highlights: &[],
+                    };
+                    detail.show(ui, &commit, Path::new("."), Vcs::Git, &cx);
+                },
             );
             frame.textures_delta.clear();
             let labels: Vec<_> = frame

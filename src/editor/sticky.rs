@@ -569,7 +569,7 @@ void something() {
         };
         let folded = BTreeSet::from([6]);
         let region = 6..14;
-        let view = fold::View::new(24, std::slice::from_ref(&region), &folded);
+        let view = fold::View::new(24, std::slice::from_ref(&region), &folded, &[]);
         let viewport = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 300.0));
         let overlay = Overlay::new(&cache, &view, viewport, 15.0, 7, |_| false);
         assert_eq!(view.line(7), 14);

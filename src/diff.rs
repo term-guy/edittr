@@ -185,35 +185,20 @@ pub struct Row {
 
 pub struct SideBySide {
     pub rows: Vec<Row>,
-    pub blocks: Vec<(usize, Hunk)>,
     /// Set for binary files, renames without content, etc.
     pub note: Option<String>,
 }
 
 pub fn side_by_side(unified: &str) -> SideBySide {
     let mut rows = Vec::new();
-    let mut blocks = Vec::new();
     let mut note = None;
     let (mut dels, mut adds): (Vec<Side>, Vec<Side>) = (Vec::new(), Vec::new());
     let (mut ln, mut rn) = (0usize, 0usize);
     let mut in_hunk = false;
     let mut last_old_end = 0usize;
-    let flush = |rows: &mut Vec<Row>, blocks: &mut Vec<(usize, Hunk)>, dels: &mut Vec<Side>, adds: &mut Vec<Side>, ln: usize, rn: usize| {
-        if !dels.is_empty() || !adds.is_empty() {
-            blocks.push((
-                rows.len(),
-                Hunk {
-                    old: ln - 1 - dels.len()..ln - 1,
-                    new: rn - 1 - adds.len()..rn - 1,
-                },
-            ));
-            flush(rows, dels, adds);
-        }
-    };
-
     for line in unified.lines() {
         if let Some(h) = line.strip_prefix("@@ ") {
-            flush(&mut rows, &mut blocks, &mut dels, &mut adds, ln, rn);
+            flush(&mut rows, &mut dels, &mut adds);
             let (old_start, new_start) = parse_hunk_header(h);
             if old_start > last_old_end + 1 && !rows.is_empty() {
                 rows.push(Row {
@@ -230,6 +215,8 @@ pub fn side_by_side(unified: &str) -> SideBySide {
             }
             ln = old_start;
             rn = new_start;
+            // Lines before the hunk count as seen, even if it only adds lines.
+            last_old_end = old_start - 1;
             in_hunk = true;
             continue;
         }
@@ -241,7 +228,7 @@ pub fn side_by_side(unified: &str) -> SideBySide {
         }
         match line.as_bytes().first() {
             Some(b' ') => {
-                flush(&mut rows, &mut blocks, &mut dels, &mut adds, ln, rn);
+                flush(&mut rows, &mut dels, &mut adds);
                 let text = line[1..].to_string();
                 rows.push(Row {
                     kind: Kind::Same,
@@ -276,7 +263,7 @@ pub fn side_by_side(unified: &str) -> SideBySide {
             Some(b'\\') => {} // "\ No newline at end of file"
             None => {
                 // Some tools strip the leading space of empty context lines.
-                flush(&mut rows, &mut blocks, &mut dels, &mut adds, ln, rn);
+                flush(&mut rows, &mut dels, &mut adds);
                 rows.push(Row {
                     kind: Kind::Same,
                     left: Some(Side {
@@ -294,12 +281,12 @@ pub fn side_by_side(unified: &str) -> SideBySide {
                 rn += 1;
             }
             _ => {
-                flush(&mut rows, &mut blocks, &mut dels, &mut adds, ln, rn);
+                flush(&mut rows, &mut dels, &mut adds);
                 in_hunk = false; // next file header in a multi-file diff
             }
         }
     }
-    flush(&mut rows, &mut blocks, &mut dels, &mut adds, ln, rn);
+    flush(&mut rows, &mut dels, &mut adds);
     if rows.is_empty() && note.is_none() {
         note = Some(if unified.trim().is_empty() {
             "No changes".into()
@@ -307,7 +294,7 @@ pub fn side_by_side(unified: &str) -> SideBySide {
             "No text changes (mode or rename only)".into()
         });
     }
-    SideBySide { rows, blocks, note }
+    SideBySide { rows, note }
 }
 
 /// Pair up a block of removed and added lines row by row.
@@ -329,6 +316,176 @@ fn flush(rows: &mut Vec<Row>, dels: &mut Vec<Side>, adds: &mut Vec<Side>) {
         }
         rows.push(Row { kind, left: l, right: r });
     }
+}
+
+/// Unchanged lines shown around each change in the "Changes only" views.
+pub const CONTEXT: usize = 3;
+
+/// Line ranges (0-based: old, new) of an unchanged stretch or a change.
+pub type Op = (similar::DiffTag, Range<usize>, Range<usize>);
+
+/// The two texts compared by side-by-side rows, and their unchanged stretches and changes
+/// (the blocks of the patch the rows came from). Lines a hunk-only patch leaves out are
+/// blank lines, so line numbers stay right.
+pub fn sides(rows: &[Row]) -> (String, String, Vec<Op>) {
+    use similar::DiffTag;
+    let (mut left, mut right) = (String::new(), String::new());
+    let mut ops: Vec<Op> = Vec::new();
+    let (mut ln, mut rn) = (0usize, 0usize);
+    let push = |ops: &mut Vec<Op>, tag: DiffTag, l: usize, r: usize, ln: usize, rn: usize| {
+        let same_kind = |t: DiffTag| (t == DiffTag::Equal) == (tag == DiffTag::Equal);
+        match ops.last_mut() {
+            Some((t, old, new)) if same_kind(*t) && old.end == ln && new.end == rn => {
+                old.end += l;
+                new.end += r;
+                if *t != DiffTag::Equal {
+                    *t = match (old.start == old.end, new.start == new.end) {
+                        (false, false) => DiffTag::Replace,
+                        (false, true) => DiffTag::Delete,
+                        _ => DiffTag::Insert,
+                    };
+                }
+            }
+            _ => ops.push((tag, ln..ln + l, rn..rn + r)),
+        }
+    };
+    for row in rows {
+        match row.kind {
+            Kind::Gap(n) => {
+                for _ in 0..n {
+                    left.push('\n');
+                    right.push('\n');
+                }
+                push(&mut ops, DiffTag::Equal, n, n, ln, rn);
+                ln += n;
+                rn += n;
+            }
+            kind => {
+                let (l, r) = (usize::from(row.left.is_some()), usize::from(row.right.is_some()));
+                if let Some(side) = &row.left {
+                    left.push_str(&side.text);
+                    left.push('\n');
+                }
+                if let Some(side) = &row.right {
+                    right.push_str(&side.text);
+                    right.push('\n');
+                }
+                let tag = match kind {
+                    Kind::Same => DiffTag::Equal,
+                    Kind::Removed => DiffTag::Delete,
+                    Kind::Added => DiffTag::Insert,
+                    _ => DiffTag::Replace,
+                };
+                push(&mut ops, tag, l, r, ln, rn);
+                ln += l;
+                rn += r;
+            }
+        }
+    }
+    (left, right, ops)
+}
+
+/// A unified diff (usually with the whole file as context) cut down to `context` unchanged
+/// lines around each change, with a hunk header per remaining stretch.
+pub fn collapse_unified(lines: &[String], context: usize) -> Vec<String> {
+    let changed = |l: &str| l.starts_with(['-', '+']);
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_hunk = false;
+    while i < lines.len() {
+        let line = &lines[i];
+        let Some(header) = line.strip_prefix("@@ ") else {
+            if in_hunk && !line.starts_with([' ', '-', '+', '\\']) && !line.is_empty() {
+                in_hunk = false; // next file's header
+            }
+            out.push(line.clone());
+            i += 1;
+            continue;
+        };
+        in_hunk = true;
+        let (mut old, mut new) = parse_hunk_header(header);
+        i += 1;
+        let start = i;
+        while i < lines.len() && (lines[i].is_empty() || lines[i].starts_with([' ', '-', '+', '\\'])) {
+            i += 1;
+        }
+        let body = &lines[start..i];
+        if !body.iter().any(|l| changed(l)) {
+            out.push(line.clone());
+            out.extend(body.iter().cloned());
+            continue;
+        }
+        // Lines (old, new) numbers of each body line and whether it is kept.
+        let mut near = vec![usize::MAX; body.len()];
+        let mut last = None;
+        for (j, l) in body.iter().enumerate() {
+            if changed(l) {
+                last = Some(j);
+            }
+            near[j] = last.map_or(usize::MAX, |c| j - c);
+        }
+        last = None;
+        for (j, l) in body.iter().enumerate().rev() {
+            if changed(l) {
+                last = Some(j);
+            }
+            if let Some(c) = last {
+                near[j] = near[j].min(c - j);
+            }
+        }
+        let mut keep: Vec<bool> = body.iter().enumerate().map(|(j, l)| changed(l) || near[j] <= context).collect();
+        for j in 1..body.len() {
+            if body[j].starts_with('\\') {
+                keep[j] = keep[j - 1];
+            }
+        }
+        // Emit each kept stretch under its own header.
+        let mut j = 0;
+        while j < body.len() {
+            if !keep[j] {
+                if !body[j].starts_with('\\') {
+                    if !body[j].starts_with('+') {
+                        old += 1;
+                    }
+                    if !body[j].starts_with('-') {
+                        new += 1;
+                    }
+                }
+                j += 1;
+                continue;
+            }
+            let (old_start, new_start) = (old, new);
+            let first = j;
+            while j < body.len() && keep[j] {
+                if !body[j].starts_with('\\') {
+                    if !body[j].starts_with('+') {
+                        old += 1;
+                    }
+                    if !body[j].starts_with('-') {
+                        new += 1;
+                    }
+                }
+                j += 1;
+            }
+            let (old_n, new_n) = (old - old_start, new - new_start);
+            // An empty side names the line before it, as git does.
+            let at = |start: usize, n: usize| if n == 0 { start - 1 } else { start };
+            out.push(format!("@@ -{},{old_n} +{},{new_n} @@", at(old_start, old_n), at(new_start, new_n)));
+            out.extend(body[first..j].iter().cloned());
+        }
+    }
+    out
+}
+
+/// The lines of an unchanged stretch `len` lines long that the "Changes only" view hides,
+/// keeping `context` lines next to the changes before (`!first`) and after (`!last`) it.
+pub fn hidden_unchanged(len: usize, first: bool, last: bool, context: usize) -> Option<Range<usize>> {
+    if first && last {
+        return None; // no changes at all
+    }
+    let start = if first { 0 } else { context };
+    let end = if last { len } else { len.saturating_sub(context) };
+    (end > start + 1).then_some(start..end)
 }
 
 /// "-12,5 +12,7 @@ fn foo" -> (12, 12)
@@ -410,10 +567,11 @@ mod tests {
     #[test]
     fn side_by_side_tracks_change_ranges_with_empty_sides() {
         let diff = "@@ -2,0 +3,1 @@\n+added\n@@ -6,1 +6,0 @@\n-removed\n";
-        let sides = side_by_side(diff);
+        use similar::DiffTag::*;
+        let (_, _, ops) = sides(&side_by_side(diff).rows);
         assert_eq!(
-            sides.blocks.iter().map(|(_, h)| h).collect::<Vec<_>>(),
-            [&Hunk { old: 2..2, new: 2..3 }, &Hunk { old: 5..6, new: 6..6 }]
+            ops,
+            [(Equal, 0..2, 0..2), (Insert, 2..2, 2..3), (Equal, 2..5, 3..6), (Delete, 5..6, 6..6)]
         );
     }
 
@@ -423,5 +581,77 @@ mod tests {
         assert_eq!(changed_ranges("abc", "abc"), (3..3, 3..3));
         assert_eq!(changed_ranges("aXa", "aa"), (1..2, 1..1)); // suffix can't overlap prefix
         assert_eq!(changed_ranges("héllo", "hallo"), (1..2, 1..2));
+    }
+
+    /// A whole-file unified diff of 20 lines with line 10 changed.
+    fn whole_file() -> String {
+        let mut diff = String::from("@@ -1,20 +1,20 @@\n");
+        for i in 1..=20 {
+            if i == 10 {
+                diff.push_str("-old 10\n+new 10\n");
+            } else {
+                diff.push_str(&format!(" line {i}\n"));
+            }
+        }
+        diff
+    }
+
+    #[test]
+    fn sides_rebuild_both_texts_and_the_changes() {
+        use similar::DiffTag;
+        let sbs = side_by_side(&whole_file());
+        let (left, right, ops) = sides(&sbs.rows);
+        assert_eq!(left.lines().nth(9), Some("old 10"));
+        assert_eq!(right.lines().nth(9), Some("new 10"));
+        assert_eq!((left.lines().count(), right.lines().count()), (20, 20));
+        assert_eq!(
+            ops,
+            [
+                (DiffTag::Equal, 0..9, 0..9),
+                (DiffTag::Replace, 9..10, 9..10),
+                (DiffTag::Equal, 10..20, 10..20)
+            ]
+        );
+        // A hunk-only patch: the lines it leaves out are blank, so numbers stay right.
+        let (left, right, ops) = sides(&side_by_side("@@ -3,2 +3,1 @@\n a\n-b\n").rows);
+        assert_eq!((left.as_str(), right.as_str()), ("\n\na\nb\n", "\n\na\n"));
+        assert_eq!(ops, [(DiffTag::Equal, 0..3, 0..3), (DiffTag::Delete, 3..4, 3..3)]);
+    }
+
+    #[test]
+    fn collapses_unified_with_new_hunk_headers() {
+        let lines: Vec<String> = whole_file().lines().map(str::to_string).collect();
+        let out = collapse_unified(&lines, 3);
+        assert_eq!(out[0], "@@ -7,7 +7,7 @@");
+        assert_eq!(out.len(), 1 + 3 + 2 + 3);
+        assert_eq!(out[4], "-old 10");
+        // A change at the very end, with no trailing newline.
+        let lines: Vec<String> = [
+            "@@ -1,6 +1,6 @@",
+            " a",
+            " b",
+            " c",
+            " d",
+            " e",
+            "-f",
+            "\\ No newline at end of file",
+            "+g",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let out = collapse_unified(&lines, 2);
+        assert_eq!(out, ["@@ -4,3 +4,3 @@", " d", " e", "-f", "\\ No newline at end of file", "+g"]);
+        // A pure insertion keeps git's "line before" numbering for the empty side.
+        let lines: Vec<String> = ["@@ -1,4 +1,5 @@", " a", " b", " c", " d", "+e"].map(str::to_string).to_vec();
+        assert_eq!(collapse_unified(&lines, 0), ["@@ -4,0 +5,1 @@", "+e"]);
+    }
+
+    #[test]
+    fn hidden_unchanged_keeps_context_next_to_changes() {
+        assert_eq!(hidden_unchanged(10, true, false, 3), Some(0..7));
+        assert_eq!(hidden_unchanged(10, false, true, 3), Some(3..10));
+        assert_eq!(hidden_unchanged(10, false, false, 3), Some(3..7));
+        assert_eq!(hidden_unchanged(7, false, false, 3), None);
+        assert_eq!(hidden_unchanged(10, true, true, 3), None);
     }
 }

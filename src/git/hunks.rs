@@ -359,7 +359,7 @@ pub(crate) fn apply_diff_hunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::side_by_side;
+    use crate::diff::{side_by_side, sides};
 
     struct Repo(PathBuf);
 
@@ -392,7 +392,14 @@ mod tests {
         fn apply(&self, path: &str, code: char, staged: bool, block: usize) {
             let change = FileChange { path: path.into(), code };
             let patch = diff(&self.0, &change, staged, true).text;
-            let hunk = side_by_side(&patch).blocks[block].1.clone();
+            // As the comparison views take them: the patch's changes, from its rows.
+            let (_, _, ops) = sides(&side_by_side(&patch).rows);
+            let (_, old, new) = ops
+                .into_iter()
+                .filter(|(tag, ..)| *tag != similar::DiffTag::Equal)
+                .nth(block)
+                .unwrap();
+            let hunk = Hunk { old, new };
             apply_diff_hunk(&self.0, &change, staged, true, &patch, hunk).unwrap();
         }
     }

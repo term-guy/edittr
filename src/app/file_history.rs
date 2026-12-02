@@ -220,7 +220,7 @@ impl History {
                 return Ok(Tab::Hex(Box::new(viewer)));
             }
             let mut diff = DiffTab::new(title, path, &patch, DiffSource::Commit, ignore_eol, false);
-            if !diff.sbs.rows.iter().any(|row| row.left.is_some() || row.right.is_some()) {
+            if diff.live.is_none() {
                 diff.inline = true; // A rename-only change still has useful patch headers.
             }
             Ok(Tab::Diff(Box::new(diff)))

@@ -20,6 +20,9 @@ pub struct Request {
     pub char_idx: usize,
     pub client: Option<Arc<lsp::Launch>>,
     pub revision: lsp::Revision,
+    /// `text` is another version of `path` (a side of a comparison): the text search looks in
+    /// the file itself, so a result opens at a real line of it.
+    pub snapshot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,7 +87,17 @@ pub fn run(req: Request) -> Outcome {
         }
     }
     let (cursor_line, _) = line_col16(&req.text, req.char_idx);
-    let current = (!ignored(&req.path)).then_some(req.text.as_str());
+    // (Not a huge file: a log in the large-file viewer, say.)
+    let small = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() <= 16 * 1024 * 1024);
+    let on_disk = (req.snapshot && small(&req.path))
+        .then(|| std::fs::read_to_string(&req.path).ok())
+        .flatten();
+    let text = if req.snapshot {
+        on_disk.as_deref()
+    } else {
+        Some(req.text.as_str())
+    };
+    let current = text.filter(|_| !ignored(&req.path));
     match heuristic(&req.root, (req.files)(), &req.path, current, cursor_line, &word) {
         Some(target) => Outcome::Found {
             target,

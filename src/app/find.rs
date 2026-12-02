@@ -42,15 +42,26 @@ pub(super) struct Find {
 
 impl App {
     pub(super) fn show_find(&mut self, replacing: bool) {
-        // A read-only comparison has its own find bar; the editable one finds in its working copy.
-        if let Some(Tab::Diff(d)) = self.tabs.get_mut(self.active)
-            && !(d.live.is_some() && !d.inline)
-        {
-            match d.find.as_mut() {
-                Some(find) => find.focus = true,
-                None => d.find = Some(super::diff_find::DiffFind::open()),
+        // A comparison finds in its focused pane (or the inline patch); the working copy of an
+        // editable one is the file's own document (below).
+        if let Some(Tab::Diff(d)) = self.tabs.get_mut(self.active) {
+            if let Some(doc) = d.find_target() {
+                self.find.open_for(doc, false);
+                return;
             }
-            return;
+            if !self.is_live_diff(self.active) {
+                return;
+            }
+        }
+        // A commit's or a stash's changes in their own views; a very large file's own find.
+        match self.tabs.get_mut(self.active) {
+            Some(Tab::Graph) => return self.graph_detail.open_find(),
+            Some(Tab::Stash(view)) => return view.detail.open_find(),
+            Some(Tab::Large(view)) => {
+                view.focus_find = true;
+                return;
+            }
+            _ => {}
         }
         // The split editor has its own find bar, for its own view of the file.
         if let Some(si) = self.split.filter(|_| self.split_focused) {
@@ -115,7 +126,7 @@ impl Find {
             self.opts.query = if self.opts.regex { regex::escape(&text) } else { text };
         }
         self.open = true;
-        self.replacing = replacing;
+        self.replacing = replacing && !doc.read_only;
         self.focus_query = true;
         self.reveal_from = Some((doc.id, doc.cursor.min(doc.anchor)));
     }
@@ -141,6 +152,8 @@ impl Find {
         if !self.open {
             return;
         }
+        // Read-only text (comparisons, old versions): find only.
+        self.replacing &= !doc.read_only;
         if !dialog_open && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.close(doc, ui.ctx());
             return;
@@ -196,8 +209,10 @@ impl Find {
 
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            let caret = if self.replacing { ic::CARET_DOWN } else { ic::CARET_RIGHT };
-            toggle(ui, &mut self.replacing, caret, "Toggle replace");
+            if !doc.read_only {
+                let caret = if self.replacing { ic::CARET_DOWN } else { ic::CARET_RIGHT };
+                toggle(ui, &mut self.replacing, caret, "Toggle replace");
+            }
             let mut query = super::tab_field::show(ui, query_id, &mut self.opts.query, |field| {
                 field.desired_width(190.0).hint_text("Find")
             });

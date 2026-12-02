@@ -109,8 +109,10 @@ pub struct State {
     base_view: Arc<fold::View>,
     wrap: WrapCache,
     sticky: sticky::Cache,
-    /// (version, folded) the regions/view were computed for.
-    view_key: Option<(u64, Vec<usize>)>,
+    /// Lines the host hides (`Extras::skip`), less the ones around carets.
+    skipped: Vec<Range<usize>>,
+    /// (version, folded, skipped) the regions/view were computed for.
+    view_key: Option<(u64, Vec<usize>, Vec<Range<usize>>)>,
     /// Vertical scroll offset to apply next frame (minimap clicks).
     scroll_to: Option<f32>,
     /// Line (fractional) to put at the top next frame (`scroll_to_line`).
@@ -188,22 +190,49 @@ impl State {
     }
 
     /// Fold regions and the row view for the current text (recomputed after edits or fold changes).
-    fn update_view(&mut self, text: &str, version: u64) {
+    fn update_view(&mut self, text: &str, version: u64, skip: &[Range<usize>]) {
+        let ix = self.index_arc(text, version);
+        self.skipped = if skip.is_empty() {
+            Vec::new()
+        } else {
+            // A caret in a hidden stretch (find, go to line, ...) shows it with lines around it.
+            const AROUND: usize = 3;
+            let mut carets: Vec<usize> = self.sels.iter().map(|s| ix.line_of_byte(s.head)).collect();
+            carets.sort_unstable();
+            let mut out = Vec::new();
+            for r in skip {
+                let mut start = r.start;
+                for &c in carets.iter().filter(|&&c| c + AROUND >= r.start && c < r.end + AROUND) {
+                    let (lo, hi) = (c.saturating_sub(AROUND), c + AROUND + 1);
+                    if lo > start {
+                        out.push(start..lo.min(r.end));
+                    }
+                    start = start.max(hi);
+                }
+                if start < r.end {
+                    out.push(start..r.end);
+                }
+            }
+            out.retain(|r| r.len() > 1);
+            out
+        };
         let folded: Vec<usize> = self.folded.iter().copied().collect();
-        if self.view_key.as_ref().is_some_and(|(v, f)| *v == version && *f == folded) {
+        if self
+            .view_key
+            .as_ref()
+            .is_some_and(|(v, f, s)| *v == version && *f == folded && *s == self.skipped)
+        {
             return;
         }
-        let ix = self.index_arc(text, version);
-        if self.view_key.as_ref().is_none_or(|(v, _)| *v != version) {
+        if self.view_key.as_ref().is_none_or(|(v, _, _)| *v != version) {
             self.regions = fold::regions(text, &ix);
             let starts: BTreeSet<usize> = self.regions.iter().map(|r| r.start).collect();
             self.folded.retain(|l| starts.contains(l));
         }
-        self.base_view = Arc::new(fold::View::new(ix.lines(), &self.regions, &self.folded));
+        self.base_view = Arc::new(fold::View::new(ix.lines(), &self.regions, &self.folded, &self.skipped));
         self.view = self.base_view.clone();
         self.wrap.applied = None;
-        let folded: Vec<usize> = self.folded.iter().copied().collect();
-        self.view_key = Some((version, folded));
+        self.view_key = Some((version, folded, self.skipped.clone()));
     }
 
     /// Unfold any region hiding a caret (after moves, edits or jumps).
@@ -438,6 +467,11 @@ pub struct Extras<'a> {
     pub semantic: &'a [highlight::TokenLine],
     /// Terms the user highlighted (Ctrl/Cmd+Shift+H), each occurrence in its own color.
     pub highlights: &'a [highlights::Highlight],
+    /// Lines to leave out (e.g. a diff's unchanged stretches), drawn as a line where they are
+    /// missing. Lines around a caret stay shown.
+    pub skip: &'a [Range<usize>],
+    /// Backgrounds behind byte ranges, sorted by start (e.g. the changed part of diff lines).
+    pub char_bg: &'a [(Range<usize>, Color32)],
 }
 
 #[derive(Default)]
@@ -859,9 +893,9 @@ pub fn show(
     // ---- layout
     st.index(text, *version);
     st.sync_bookmarks(text, *version);
-    st.update_view(text, *version);
+    st.update_view(text, *version, extras.skip);
     st.unfold_carets();
-    st.update_view(text, *version);
+    st.update_view(text, *version, extras.skip);
     let ix = st.index_arc(text, *version);
     if opts.sticky_scroll {
         let kinds = sticky::Kinds::pinned(opts.sticky_shown, opts.sticky_control_flow);
@@ -1152,6 +1186,14 @@ pub fn show(
         // Other uses of the symbol under the caret: neutral, a bit stronger where written.
         let uses = ui.visuals().text_color();
         let (read, write) = if ui.visuals().dark_mode { (0.13, 0.22) } else { (0.10, 0.17) };
+        // Range backgrounds (Extras::char_bg) on the visible lines.
+        if let (Some(&(first, _)), Some(&(last, _))) = (galleys.first(), galleys.last()) {
+            let (lo, hi) = (ix.line_start(first), ix.line_range(text, last).end);
+            let from = extras.char_bg.partition_point(|(r, _)| r.end < lo);
+            for (r, color) in extras.char_bg[from..].iter().take_while(|(r, _)| r.start <= hi) {
+                paint_ranges(&mut std::iter::once(r.clone()), *color, false);
+            }
+        }
         // User highlights (Ctrl/Cmd+Shift+H), searched in the visible lines only.
         for h in extras.highlights {
             let mut found = galleys.iter().flat_map(|&(l, _)| {
@@ -1199,6 +1241,21 @@ pub fn show(
                     font.clone(),
                     ui.visuals().weak_text_color(),
                 );
+            }
+        }
+        // Skipped lines (Extras::skip): a dashed line where they are missing.
+        let skip_color = ui.visuals().weak_text_color().gamma_multiply(0.7);
+        for r in &st.skipped {
+            let y = if r.start > 0 {
+                lay.line_y(r.start - 1) + lay.line_h(r.start - 1)
+            } else if r.end < ix.lines() {
+                lay.line_y(r.end)
+            } else {
+                continue;
+            };
+            if clip.y_range().contains(y) {
+                let points = [Pos2::new(clip.min.x, y), Pos2::new(clip.max.x, y)];
+                painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, skip_color), 4.0, 3.0));
             }
         }
         // Squiggles.
@@ -2582,6 +2639,7 @@ mod tests {
         /// Input time, advanced 0.1 s per frame (None: no time, as before), for hover animations.
         clock: Option<f64>,
         wrap: bool,
+        skip: Vec<Range<usize>>,
     }
 
     impl Harness {
@@ -2599,6 +2657,7 @@ mod tests {
                 gutter_button: None,
                 clock: None,
                 wrap: false,
+                skip: Vec::new(),
             };
             let id = h.id;
             h.ctx.memory_mut(|m| m.request_focus(id));
@@ -2649,6 +2708,7 @@ mod tests {
                 let extras = Extras {
                     gutter: &self.gutter,
                     gutter_button: self.gutter_button,
+                    skip: &self.skip,
                     ..Default::default()
                 };
                 out = show(ui, id, st, text, version, hl, &opts, &extras);
@@ -2678,6 +2738,45 @@ mod tests {
     }
 
     const NONE: egui::Modifiers = egui::Modifiers::NONE;
+
+    #[test]
+    fn read_only_text_still_goes_to_definitions_on_ctrl_click() {
+        let mut h = Harness::new("fn foo() {}\nfoo();\n");
+        h.read_only = true;
+        // Where "foo" of the second line is drawn: put the caret in it and read its rect.
+        h.st.select(13..13);
+        let pos = h.frame(vec![]).caret_rect.unwrap().center();
+        h.st.select(0..0);
+        h.frame(vec![Event::PointerMoved(pos)]);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        h.frame(vec![Event::ModifiersChanged(egui::Modifiers::COMMAND), click(true)]);
+        let goto = h.frame(vec![click(false)]).goto;
+        assert!(goto.is_some_and(|b| (12..=15).contains(&b)), "{goto:?}");
+        assert_eq!(h.text, "fn foo() {}\nfoo();\n");
+    }
+
+    #[test]
+    fn skipped_lines_stay_hidden_except_around_the_caret() {
+        let text: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let mut h = Harness::new(&text);
+        h.skip = std::iter::once(2..28).collect();
+        h.st.select(0..0);
+        h.frame(vec![]);
+        // Lines 0-3 (the caret's line and 3 more), 28, 29 and the empty last line.
+        assert_eq!(h.st.view.count(), 7);
+        assert!(!h.st.view.is_hidden(3) && h.st.view.is_hidden(4) && h.st.view.is_hidden(27) && !h.st.view.is_hidden(28));
+        // A caret in the hidden stretch (find, go to line) shows it with 3 lines around it.
+        let at = text.find("line 15").unwrap();
+        h.st.select(at..at);
+        h.frame(vec![]);
+        assert!((12..=18).all(|l| !h.st.view.is_hidden(l)));
+        assert!(h.st.view.is_hidden(11) && h.st.view.is_hidden(19));
+    }
 
     #[test]
     fn clicks_gutter_changes_without_moving_the_caret() {

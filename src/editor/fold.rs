@@ -71,8 +71,9 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(lines: usize, regions: &[Range<usize>], folded: &BTreeSet<usize>) -> Self {
-        if folded.is_empty() {
+    /// `skip`: other lines left out entirely (e.g. unchanged stretches of a diff).
+    pub fn new(lines: usize, regions: &[Range<usize>], folded: &BTreeSet<usize>, skip: &[Range<usize>]) -> Self {
+        if folded.is_empty() && skip.is_empty() {
             return Self {
                 rows: None,
                 lines,
@@ -82,6 +83,11 @@ impl View {
         let mut hidden = vec![false; lines];
         for r in regions.iter().filter(|r| folded.contains(&r.start)) {
             for h in hidden.iter_mut().take(r.end.min(lines)).skip(r.start + 1) {
+                *h = true;
+            }
+        }
+        for r in skip {
+            for h in hidden.iter_mut().take(r.end.min(lines)).skip(r.start) {
                 *h = true;
             }
         }
@@ -195,13 +201,13 @@ mod tests {
         assert_eq!(r, vec![0..6, 1..3]);
         let mut folded = BTreeSet::new();
         folded.insert(1);
-        let v = View::new(ix.lines(), &r, &folded);
+        let v = View::new(ix.lines(), &r, &folded, &[]);
         assert!(v.is_hidden(2) && !v.is_hidden(3));
         assert_eq!(v.row(3), 2);
         assert_eq!(v.row(2), 1); // hidden line -> its header
         assert_eq!(v.step(1, 1), 3);
         folded.insert(0);
-        let v = View::new(ix.lines(), &r, &folded);
+        let v = View::new(ix.lines(), &r, &folded, &[]);
         assert_eq!(v.line(1), 6);
         assert_eq!(v.count(), ix.lines() - 5);
     }
@@ -213,15 +219,23 @@ mod tests {
         let r = regions(text, &ix);
         // Line 3 takes three rows, everything else one.
         let rows = |l: usize| if l == 3 { 3 } else { 1 };
-        let v = View::new(ix.lines(), &r, &BTreeSet::new()).wrapped(rows);
+        let v = View::new(ix.lines(), &r, &BTreeSet::new(), &[]).wrapped(rows);
         assert_eq!(v.count(), ix.lines() + 2);
         assert_eq!((v.row(3), v.rows_of(3), v.row(4)), (3, 3, 6));
         assert_eq!([v.line(3), v.line(4), v.line(5), v.line(6)], [3, 3, 3, 4]);
         // Folded and wrapped: line 1 is hidden, so line 3 starts on row 2.
-        let v = View::new(ix.lines(), &r, &BTreeSet::from([0])).wrapped(rows);
+        let v = View::new(ix.lines(), &r, &BTreeSet::from([0]), &[]).wrapped(rows);
         assert!(v.is_hidden(1));
         assert_eq!((v.row(3), v.line(4), v.row(4)), (2, 3, 5));
         assert_eq!(v.row(1), 0);
+    }
+
+    #[test]
+    fn skipped_lines_are_left_out() {
+        let v = View::new(10, &[], &BTreeSet::new(), &[2..5, 8..10]);
+        assert_eq!(v.count(), 5);
+        assert!(v.is_hidden(2) && v.is_hidden(4) && !v.is_hidden(5) && v.is_hidden(9));
+        assert_eq!((v.row(5), v.line(2)), (2, 5));
     }
 
     #[test]

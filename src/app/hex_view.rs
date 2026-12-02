@@ -671,11 +671,12 @@ impl App {
         if tab.ignore_eol != self.settings.diff_ignore_eol && !matches!(tab.source, DiffSource::Commit) {
             self.load_diff(tab.title, tab.path, tab.source, refresh);
         } else {
+            tab.set_changes_only(self.settings.diff_changes_only);
             if let Some(current) = current {
                 tab.inline = current.inline;
                 if refresh {
-                    if current.hunks_stale {
-                        tab.jump = Some(current.top_row.saturating_add(3).min(tab.sbs.rows.len().saturating_sub(1)));
+                    let editable = current.live.as_ref().is_some_and(|live| live.editable());
+                    if current.hunks_stale || !editable {
                         if let (Some(next), Some(previous)) = (&mut tab.live, &current.live) {
                             next.keep_scroll_from(previous);
                         }
@@ -724,7 +725,8 @@ impl App {
                 let read = |source: &Source| source.read(0..source.size).map_err(|err| err.to_string());
                 let (a, b) = (read(&pair.left)?, read(&pair.right)?);
                 let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
-                let hunks = crate::diff::unified_hunks(&a, &b, ignore_eol, 3, str::to_owned);
+                let context = a.lines().count().max(b.lines().count());
+                let hunks = crate::diff::unified_hunks(&a, &b, ignore_eol, context, str::to_owned);
                 let only_eol = hunks.is_empty() && a != b;
                 let patch = if hunks.is_empty() {
                     hunks

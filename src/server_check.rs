@@ -159,6 +159,7 @@ pub fn round_trip(sample: &Sample, bundled_only: bool, timeout: Duration) -> Res
                 char_idx: idx,
                 client: Some(launch.clone()),
                 revision: (0, 0),
+                snapshot: false,
             };
             match goto::run(req) {
                 Outcome::Found { target, via } if via == spec.name => break target,

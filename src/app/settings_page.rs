@@ -172,6 +172,11 @@ const SECTIONS: &[(&str, &[Item])] = &[
                 "Go to the first change",
                 "Opening a changed file's comparison scrolls to its first change (and puts the caret there when it is editable).",
             ),
+            item(
+                Toggle(Setting::DiffChangesOnly),
+                "Show only the changes",
+                "Comparisons hide unchanged lines more than 3 lines away from a change (the full file otherwise). Also a switch in the comparison's toolbar.",
+            ),
         ],
     ),
     (

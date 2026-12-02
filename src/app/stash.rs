@@ -1,7 +1,7 @@
-use super::{App, Confirm, Side, Tab, VcsOperation, commit_view::CommitView};
+use super::commit_view::{CommitView, Definition, ViewCx};
+use super::{App, Confirm, Side, Tab, VcsOperation};
 use crate::commands::Command;
 use crate::icons as ic;
-use crate::theme::Palette;
 use crate::vcs::{Stash, StashAction, Vcs};
 use eframe::egui;
 use std::path::PathBuf;
@@ -26,8 +26,8 @@ pub(super) struct StashView {
 }
 
 impl StashView {
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        self.detail.show_stash(ui, &self.entry.commit, &self.repo, palette);
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, cx: &ViewCx) -> Option<Definition> {
+        self.detail.show_stash(ui, &self.entry.commit, &self.repo, cx)
     }
 }
 
