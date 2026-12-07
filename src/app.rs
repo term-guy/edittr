@@ -4101,6 +4101,7 @@ impl eframe::App for App {
         }
         self.poll_background(&ctx);
         self.file_drops(&ctx);
+        self.notes_key_shortcuts(&ctx);
         self.explorer_rename_shortcut(&ctx);
         self.begin_explorer_input(&ctx);
         self.shortcuts(&ctx);

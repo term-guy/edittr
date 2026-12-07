@@ -57,6 +57,10 @@ pub(super) struct NotesPanel {
     sort: Sort,
     filter: String,
     dialog: Option<Dialog>,
+    /// The clicked note or folder (and whether it is a folder): Delete and F2 act on it.
+    selected: Option<(PathBuf, bool)>,
+    /// Its row, to tell whether it still has the keyboard focus.
+    selected_row: Option<egui::Id>,
 }
 
 impl NotesPanel {
@@ -73,6 +77,8 @@ impl NotesPanel {
 }
 
 enum Act {
+    /// A row was clicked (`true`: take the keyboard focus) or the selected row was drawn.
+    Select(PathBuf, bool, egui::Id, bool),
     Open(PathBuf),
     Toggle(PathBuf),
     NewNote(PathBuf),
@@ -280,11 +286,18 @@ fn row_ui(ui: &mut egui::Ui, node: &Node, depth: usize, panel: &NotesPanel, acti
     let row = ui
         .horizontal(|ui| {
             ui.add_space(depth as f32 * 12.0);
-            ui.add(egui::Button::selectable(active == Some(node.path.as_path()), text).truncate())
+            let selected = panel.selected.as_ref().is_some_and(|(path, _)| *path == node.path);
+            ui.add(egui::Button::selectable(selected || active == Some(node.path.as_path()), text).truncate())
         })
         .inner;
-    let drag = ui.interact(row.rect, row.id.with("drag"), egui::Sense::drag());
-    drag.dnd_set_drag_payload(NoteDrag(node.path.clone()));
+    // The row itself also senses drags (a separate drag area on top would swallow the clicks):
+    // a click opens, a press that moves drags.
+    let row = row.interact(egui::Sense::click_and_drag());
+    row.dnd_set_drag_payload(NoteDrag(node.path.clone()));
+    let clicked = row.clicked() || row.secondary_clicked();
+    if clicked || panel.selected.as_ref().is_some_and(|(path, _)| *path == node.path) {
+        acts.push(Act::Select(node.path.clone(), node.folder, row.id, clicked));
+    }
     if row.clicked() {
         acts.push(if node.folder {
             Act::Toggle(node.path.clone())
@@ -445,7 +458,8 @@ impl App {
                     found.sort_by_key(|a| std::cmp::Reverse(a.modified));
                 }
                 for note in found {
-                    let selected = active.as_deref() == Some(note.path.as_path());
+                    let selected = active.as_deref() == Some(note.path.as_path())
+                        || panel.selected.as_ref().is_some_and(|(path, _)| *path == note.path);
                     let folder = note
                         .path
                         .parent()
@@ -456,7 +470,11 @@ impl App {
                     if !folder.is_empty() {
                         ui.weak(RichText::new(format!("      {folder}")).small());
                     }
-                    if row.clicked() {
+                    let clicked = row.clicked();
+                    if clicked || panel.selected.as_ref().is_some_and(|(path, _)| *path == note.path) {
+                        acts.push(Act::Select(note.path.clone(), false, row.id, clicked));
+                    }
+                    if clicked {
                         acts.push(Act::Open(note.path.clone()));
                     }
                 }
@@ -503,6 +521,13 @@ impl App {
 
     fn notes_act(&mut self, act: Act, ctx: &egui::Context) {
         match act {
+            Act::Select(path, folder, row, focus) => {
+                if focus {
+                    ctx.memory_mut(|m| m.request_focus(row));
+                }
+                self.notes_panel.selected = Some((path, folder));
+                self.notes_panel.selected_row = Some(row);
+            }
             Act::Open(path) => self.open_file(&path),
             Act::Toggle(path) => {
                 if !self.notes_panel.expanded.remove(&path) {
@@ -545,6 +570,52 @@ impl App {
         }
     }
 
+    /// Delete (or Cmd+Backspace on macOS) and F2 on the selected Notes row: delete or rename it.
+    /// Runs before the global shortcuts, where F2 renames a symbol.
+    pub(super) fn notes_key_shortcuts(&mut self, ctx: &egui::Context) {
+        let panel = &self.notes_panel;
+        let (Some((path, folder)), Some(row)) = (&panel.selected, panel.selected_row) else {
+            return;
+        };
+        if self.side != Side::Notes
+            || !self.side_open
+            || panel.dialog.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some() || m.focused() != Some(row))
+        {
+            return;
+        }
+        let (path, folder) = (path.clone(), *folder);
+        let mac = ctx.os().is_mac();
+        let (delete, rename) = ctx.input_mut(|input| {
+            let (mut delete, mut rename) = (false, false);
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let is_delete = (*key == Key::Delete && *modifiers == Modifiers::NONE)
+                    || (mac && *key == Key::Backspace && *modifiers == (Modifiers::MAC_CMD | Modifiers::COMMAND));
+                let is_rename = *key == Key::F2 && *modifiers == Modifiers::NONE;
+                delete |= is_delete;
+                rename |= is_rename;
+                !(is_delete || is_rename)
+            });
+            (delete, rename)
+        });
+        if delete {
+            self.notes_act(Act::Delete(path, folder), ctx);
+        } else if rename {
+            self.notes_act(Act::Rename(path), ctx);
+        }
+    }
+
     /// Move or rename a note or folder, and follow it in the open tabs.
     fn relocate_note(&mut self, from: &Path, to: &Path) -> Result<(), String> {
         relocate(from, to)?;
@@ -576,6 +647,15 @@ impl App {
         }
         if self.notes_panel.expanded.remove(from) {
             self.notes_panel.expanded.insert(to.to_owned());
+        }
+        if let Some((path, _)) = &mut self.notes_panel.selected
+            && let Ok(rest) = path.strip_prefix(from)
+        {
+            *path = if rest.as_os_str().is_empty() {
+                to.to_owned()
+            } else {
+                to.join(rest)
+            };
         }
         self.notes_panel.loaded = false;
         Ok(())
@@ -669,6 +749,7 @@ impl App {
                         .map(|(i, _)| i)
                         .collect();
                     self.close_tabs(open, false);
+                    self.notes_panel.selected = None;
                     self.notes_panel.loaded = false;
                 }),
         };
@@ -733,6 +814,90 @@ mod tests {
         }
         let note = find(&texts, "Login bug").expect("the note is listed by its heading");
         let folder = find(&texts, "work").expect("the folder is listed");
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        // A click opens the note, and a click on a folder expands it.
+        frame(click(note), &mut app);
+        assert!(
+            app.open_jobs.iter().any(|job| job.path == root.join("bug.md")),
+            "clicking a note opens it"
+        );
+        frame(click(folder), &mut app);
+        assert!(
+            app.notes_panel.expanded.contains(&root.join("work")),
+            "clicking a folder expands it"
+        );
+        frame(click(folder), &mut app);
+        assert!(!app.notes_panel.expanded.contains(&root.join("work")));
+        // A right-click shows the menu, and its items work.
+        let secondary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(note), secondary(note, true)], &mut app);
+        frame(vec![secondary(note, false)], &mut app);
+        let menu = frame(vec![], &mut app);
+        let rename = find(&menu, "Rename").expect("right-click shows the menu");
+        assert!(find(&menu, "Delete").is_some() && find(&menu, crate::reveal::LABEL).is_some());
+        frame(click(rename), &mut app);
+        assert!(
+            matches!(&app.notes_panel.dialog, Some(Dialog::Rename { path, .. }) if *path == root.join("bug.md")),
+            "Rename… opens the rename dialog"
+        );
+        app.notes_panel.dialog = None;
+        frame(vec![], &mut app);
+        // The clicked note is selected: F2 renames it and Delete deletes it.
+        frame(click(note), &mut app);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        for (pressed, expect_rename) in [(Key::F2, true), (Key::Delete, false)] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![key(pressed)],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.side = Side::Notes;
+                    app.side_open = true;
+                    app.notes_key_shortcuts(ui.ctx());
+                    app.notes_view(ui);
+                },
+            );
+            output.textures_delta.clear();
+            let path = root.join("bug.md");
+            match &app.notes_panel.dialog {
+                Some(Dialog::Rename { path: p, .. }) if expect_rename => assert_eq!(*p, path),
+                Some(Dialog::Delete {
+                    path: p, folder: false, ..
+                }) if !expect_rename => assert_eq!(*p, path),
+                _ => panic!("{pressed:?} on the selected note: no dialog"),
+            }
+            app.notes_panel.dialog = None;
+            frame(click(note), &mut app);
+        }
+        frame(vec![egui::Event::PointerMoved(egui::pos2(290.0, 390.0))], &mut app);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
