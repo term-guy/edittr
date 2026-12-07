@@ -54,6 +54,7 @@ const STEPS: &[&str] = &[
     "file-history",
     "file-history-diff",
     "markdown-preview",
+    "paste-image-name",
     "hex-view",
     "hex-comparison",
 ];
@@ -229,6 +230,15 @@ impl Tour {
             "hex-view" | "hex-comparison" => matches!(app.tabs.get(app.active), Some(Tab::Hex(viewer)) if !viewer.loading()),
             _ => true,
         };
+        if name == "paste-image-name" && self.frames == 5 {
+            // A screenshot pasted into the note: the app asks for its name.
+            let (w, h) = (480, 180);
+            let pixels: Vec<Color32> = (0..w * h)
+                .map(|i| Color32::from_rgb((i % w * 255 / w) as u8, 120, (i / w * 255 / h) as u8))
+                .collect();
+            let image = egui::ColorImage::new([w, h], pixels);
+            self.inject.push(egui::Event::PasteImage(Arc::new(image)));
+        }
         if name == "markdown-preview" && self.frames == 14 {
             self.inject.push(egui::Event::Text("Live preview".into()));
         }
@@ -245,7 +255,7 @@ impl Tour {
             && app.quick_open.as_ref().is_none_or(|q| q.files_rx.is_none());
         let elapsed = self.started.elapsed();
         let min_frames = match name {
-            "column-select" | "diff-side-by-side" | "markdown-preview" => 40,
+            "column-select" | "diff-side-by-side" | "markdown-preview" | "paste-image-name" => 40,
             // Give the language server time to answer.
             "lsp-hover" | "lsp-completion" | "c-flags" | "disk-changed" => 150,
             _ => 10,
@@ -446,7 +456,15 @@ impl Tour {
                     "> This preview follows the editor as you scroll.\n\n",
                     "```rust\nfn main() {\n    println!(\"Hello!\");\n}\n```\n\n",
                     "| Section | Status |\n| :--- | :---: |\n| Draft | Ready |\n\n---\n\n",
+                    "![Pasted screenshot](images/tour-shot.png)\n\n",
                 ));
+                // A pasted image, as notes.rs saves them.
+                let (w, h) = (360u32, 140u32);
+                let pixels: Vec<u8> = (0..w * h)
+                    .flat_map(|i| [(i % w * 255 / w) as u8, 90, (i / w * 255 / h) as u8, 255])
+                    .collect();
+                let _ = std::fs::create_dir_all(demo.join("images"));
+                let _ = image::save_buffer(demo.join("images/tour-shot.png"), &pixels, w, h, image::ColorType::Rgba8);
                 let end = text.chars().count();
                 app.add_file_tab(&demo.join("preview-tour.md"), text, false, crate::encoding::Encoding::default());
                 let index = app.tabs.len() - 1;

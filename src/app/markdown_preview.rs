@@ -14,11 +14,75 @@ pub(super) struct Preview {
     last_scroll: f32,
     editor_top: Option<f32>,
     reveal: Option<f32>,
+    images: Images,
+}
+
+/// Decoded images of the preview, loaded on background threads.
+#[derive(Default)]
+pub(super) struct Images {
+    map: HashMap<PathBuf, Image>,
+}
+
+enum Image {
+    Loading(Option<Receiver<Result<egui::ColorImage, String>>>),
+    Ready(egui::TextureHandle),
+    /// Retried after a moment: a pasted image may still be being written.
+    Failed(String, std::time::Instant),
+}
+
+/// Wider images are scaled down when loaded (the preview is never that wide).
+const MAX_IMAGE_WIDTH: u32 = 2400;
+
+fn decode(path: &Path) -> Result<egui::ColorImage, String> {
+    let mut image = image::open(path).map_err(|err| err.to_string())?;
+    if image.width() > MAX_IMAGE_WIDTH {
+        let height = (u64::from(image.height()) * u64::from(MAX_IMAGE_WIDTH) / u64::from(image.width())).max(1) as u32;
+        image = image.resize_exact(MAX_IMAGE_WIDTH, height, image::imageops::FilterType::Triangle);
+    }
+    let rgba = image.to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
+}
+
+impl Images {
+    fn get(&mut self, ctx: &egui::Context, path: &Path) -> &Image {
+        let retry = match self.map.get(path) {
+            None => true,
+            Some(Image::Failed(_, at)) => at.elapsed() >= std::time::Duration::from_secs(1),
+            _ => false,
+        };
+        if retry {
+            let owned = path.to_owned();
+            self.map
+                .insert(path.to_owned(), Image::Loading(Some(background(ctx, move || decode(&owned)))));
+        }
+        let entry = self.map.get_mut(path).expect("inserted above");
+        if let Image::Loading(rx) = entry
+            && let Some(result) = receive(rx)
+        {
+            *entry = match result {
+                Ok(image) => Image::Ready(ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)),
+                Err(err) => Image::Failed(err, std::time::Instant::now()),
+            };
+        } else if matches!(entry, Image::Loading(None)) {
+            *entry = Image::Failed("could not be read".into(), std::time::Instant::now());
+        }
+        if matches!(entry, Image::Failed(..)) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        entry
+    }
 }
 
 impl App {
     pub(super) fn can_preview(&self, i: usize) -> bool {
         matches!(self.tabs.get(i), Some(Tab::File(doc)) if matches!(doc.ext().as_str(), "md" | "markdown"))
+    }
+
+    pub(super) fn preview_doc(&self) -> Option<u64> {
+        self.preview.as_ref().map(|preview| preview.doc)
     }
 
     pub(super) fn open_markdown_preview(&mut self, i: usize) {
@@ -40,6 +104,15 @@ impl App {
 
     /// Returns whether the right pane was reserved for a preview.
     pub(super) fn markdown_pane(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut command = None;
+        let shown = self.markdown_pane_ui(ui, &mut command);
+        if let Some(command) = command {
+            self.run_command(command);
+        }
+        shown
+    }
+
+    fn markdown_pane_ui(&mut self, ui: &mut egui::Ui, command: &mut Option<Command>) -> bool {
         let Some(preview) = self.preview.as_mut() else { return false };
         let Some((index, doc)) = self.tabs.iter_mut().enumerate().find_map(|(i, t)| match t {
             Tab::File(doc) if doc.id == preview.doc => Some((i, doc)),
@@ -59,6 +132,16 @@ impl App {
                     ui.strong(format!("{} Preview", doc.name()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = icon_button(ui, ic::X).on_hover_text("Close preview").clicked();
+                        if ui
+                            .button(format!("{} Copy for Jira", ic::FILES))
+                            .on_hover_text(
+                                "Copy the note as rich text with its images (paste into Jira's editor), \
+                                 with Jira wiki markup as the plain-text version",
+                            )
+                            .clicked()
+                        {
+                            *command = Some(Command::CopyForJira);
+                        }
                     });
                 });
                 ui.separator();
@@ -165,7 +248,7 @@ impl Preview {
             for i in first..end {
                 let saved = self.offsets[i + 1] - self.offsets[i];
                 let y = ui.cursor().min.y;
-                block_ui(ui, &self.blocks[i], path);
+                block_ui(ui, &self.blocks[i], path, &mut self.images);
                 let height = (ui.cursor().min.y - y).max(1.0);
                 self.offsets[i] += delta;
                 delta += height - saved;
@@ -206,10 +289,11 @@ fn estimate(block: &Block, width: f32) -> f32 {
         Content::Code { text, .. } => text.lines().count().max(1) as f32 * 15.0 + 24.0,
         Content::Table { .. } => 27.0,
         Content::Rule => 17.0,
+        Content::Image { .. } => 200.0,
     }
 }
 
-fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path) {
+fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images) {
     let top = ui.cursor().min;
     let mut indent = (block.indent * 19 + block.quotes * 14) as f32;
     indent = indent.min(ui.available_width() / 2.0);
@@ -268,6 +352,7 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path) {
                 Content::Rule => {
                     ui.separator();
                 }
+                Content::Image { url, alt } => image_ui(ui, path, url, alt, images),
             }
             ui.add_space(if block.indent != 0 || matches!(block.content, Content::Table { .. }) {
                 2.0
@@ -283,6 +368,39 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path) {
             top.y..=ui.cursor().min.y,
             egui::Stroke::new(2.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
         );
+    }
+}
+
+fn image_ui(ui: &mut egui::Ui, doc: &Path, url: &str, alt: &str, images: &mut Images) {
+    let label = if alt.is_empty() { url } else { alt };
+    let Some(file) = crate::jira::local_path(doc, url) else {
+        // Web images aren't downloaded: show a link.
+        if ui.link(format!("{} {label}", ic::ARROW_SQUARE_OUT)).on_hover_text(url).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        return;
+    };
+    match images.get(&ui.ctx().clone(), &file) {
+        Image::Loading(_) => {
+            ui.weak(format!("Loading {label}…"));
+        }
+        Image::Failed(err, _) => {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("{} {label}: {err}", ic::WARNING))
+                .on_hover_text(file.display().to_string());
+        }
+        Image::Ready(texture) => {
+            let size = texture.size_vec2() / ui.ctx().pixels_per_point();
+            let size = size * (ui.available_width() / size.x).min(1.0);
+            let response = ui
+                .add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{label}\nClick to open"));
+            if response.clicked()
+                && let Ok(url) = url::Url::from_file_path(&file)
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
     }
 }
 

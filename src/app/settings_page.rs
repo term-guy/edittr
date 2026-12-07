@@ -14,6 +14,7 @@ enum Control {
     ExplorerMenu,
     DesktopEntry,
     StickyKinds,
+    NotesFolder,
     About,
     Action(Command, &'static str),
 }
@@ -210,6 +211,15 @@ const SECTIONS: &[(&str, &[Item])] = &[
         ],
     ),
     (
+        "Notes",
+        &[item(
+            NotesFolder,
+            "Notes folder",
+            "Where New note (Ctrl/Cmd+Alt+N) creates Markdown notes. Images pasted into a Markdown file are saved \
+             in an images folder next to it. Empty: \"edittr notes\" in your Documents folder.",
+        )],
+    ),
+    (
         WINDOWS,
         &[item(
             ExplorerMenu,
@@ -263,6 +273,8 @@ pub(super) struct Page {
     explorer_menu: Option<crate::shell_menu::State>,
     /// Read from ~/.local/share when the Settings tab first shows it.
     desktop_entry: Option<crate::desktop_entry::State>,
+    /// The notes folder being typed (saved when the field loses focus).
+    notes_folder: Option<String>,
 }
 
 impl Page {
@@ -487,7 +499,7 @@ impl App {
     }
 
     fn settings_row(&mut self, ui: &mut egui::Ui, item: &Item, run: &mut Option<Command>, tab_size: &mut Option<usize>) {
-        let font_control = matches!(item.control, Font(_));
+        let font_control = matches!(item.control, Font(_) | NotesFolder);
         let control_width = if font_control { 250.0 } else { 150.0 };
         let controls_below = font_control && ui.available_width() < 390.0;
         let layout = if controls_below {
@@ -524,6 +536,21 @@ impl App {
                     }
                 }
                 Font(target) => self.font_controls(ui, target),
+                NotesFolder => {
+                    let current = self.settings.notes_folder().display().to_string();
+                    let text = self.settings_page.notes_folder.get_or_insert_with(|| current.clone());
+                    let response = ui.add(egui::TextEdit::singleline(text).desired_width(250.0));
+                    if response.lost_focus() {
+                        let typed = self.settings_page.notes_folder.take().unwrap_or_default();
+                        let typed = typed.trim();
+                        if typed != current {
+                            self.settings.notes_folder = (!typed.is_empty()).then(|| PathBuf::from(typed));
+                            self.save_settings(&ui.ctx().clone());
+                        }
+                    } else if !response.has_focus() {
+                        self.settings_page.notes_folder = None;
+                    }
+                }
                 ExplorerMenu => self.explorer_menu_switch(ui),
                 DesktopEntry => self.desktop_entry_switch(ui),
                 StickyKinds => {

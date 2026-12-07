@@ -90,8 +90,29 @@ pub(super) fn select_target(doc: &mut super::Doc, target: LineTarget) {
 }
 
 impl App {
+    /// The text Ctrl+G moves in when the active tab isn't a file: a comparison's focused pane
+    /// (the working copy of an editable one is its file's document), or the shown change of a
+    /// commit or a stash.
+    fn goto_doc(&mut self) -> Option<&mut super::Doc> {
+        if let Some(Tab::Diff(d)) = self.tabs.get(self.active)
+            && !d.has_find_target()
+        {
+            let working = self.live_diff_doc(self.active)?;
+            return match self.tabs.get_mut(working)? {
+                Tab::File(doc) => Some(doc),
+                _ => None,
+            };
+        }
+        match self.tabs.get_mut(self.active)? {
+            Tab::Diff(d) => d.find_target(),
+            Tab::Graph => self.graph_detail.focused_doc(),
+            Tab::Stash(view) => view.detail.focused_doc(),
+            _ => None,
+        }
+    }
+
     pub(super) fn open_goto_line(&mut self) {
-        if matches!(self.tabs.get(self.active), Some(Tab::File(_) | Tab::Large(_) | Tab::Hex(_))) {
+        if matches!(self.tabs.get(self.active), Some(Tab::File(_) | Tab::Large(_) | Tab::Hex(_))) || self.goto_doc().is_some() {
             self.goto_line = Some(GotoLine {
                 text: String::new(),
                 focus: true,
@@ -100,16 +121,23 @@ impl App {
     }
 
     pub(super) fn goto_line_dialog(&mut self, ctx: &egui::Context) {
-        let Some(state) = &mut self.goto_line else { return };
+        if self.goto_line.is_none() {
+            return;
+        }
+        let doc_hint = |doc: &super::Doc| line_hint(doc.line_col().0 + 1, doc.text.lines().count().max(1));
         let (hint, hex_size) = match self.tabs.get(self.active) {
-            Some(Tab::File(doc)) => (line_hint(doc.line_col().0 + 1, doc.text.lines().count().max(1)), None),
+            Some(Tab::File(doc)) => (doc_hint(doc), None),
             Some(Tab::Large(v)) => (line_hint(v.window.0 + 1, v.index.lines()), None),
             Some(Tab::Hex(v)) if v.size() != 0 => (v.goto_hint(), Some(v.size())),
-            _ => {
-                self.goto_line = None;
-                return;
-            }
+            _ => match self.goto_doc() {
+                Some(doc) => (doc_hint(doc), None),
+                None => {
+                    self.goto_line = None;
+                    return;
+                }
+            },
         };
+        let Some(state) = &mut self.goto_line else { return };
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut go = None;
         let mut offset = None;
@@ -159,7 +187,11 @@ impl App {
             match self.tabs.get_mut(self.active) {
                 Some(Tab::File(doc)) => select_target(doc, LineTarget { line, col, end: None }),
                 Some(Tab::Large(v)) => v.scroll_to = Some(line.min(v.index.lines().saturating_sub(1))),
-                _ => {}
+                _ => {
+                    if let Some(doc) = self.goto_doc() {
+                        select_target(doc, LineTarget { line, col, end: None });
+                    }
+                }
             }
             close = true;
         }
@@ -181,7 +213,43 @@ fn line_hint(current: usize, total: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{App, DiffSource, DiffTab, SettingsWriter, Startup, Tab};
     use super::{LineTarget, parse, split_line_target};
+    use eframe::egui;
+
+    #[test]
+    fn goes_to_lines_in_read_only_comparisons() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = SettingsWriter::start();
+        let startup = Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let patch = "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
+        let diff = DiffTab::new("t".into(), "x.txt".into(), patch, DiffSource::Commit, false, false);
+        app.tabs.push(Tab::Diff(Box::new(diff)));
+        app.active = app.tabs.len() - 1;
+        app.open_goto_line();
+        assert!(app.goto_line.is_some());
+        // The "after" pane has the focus by default.
+        let doc = app.goto_doc().expect("a pane to go to a line in");
+        assert_eq!(doc.text, "a\nB\nc\n");
+        super::select_target(
+            doc,
+            LineTarget {
+                line: 2,
+                col: 0,
+                end: None,
+            },
+        );
+        assert_eq!(doc.goto, Some((4, 4)));
+        drop(app);
+        worker.join().unwrap();
+    }
 
     #[test]
     fn splits_line_targets_off_file_queries() {

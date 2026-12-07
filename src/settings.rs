@@ -80,6 +80,8 @@ pub(crate) struct Settings {
     pub(crate) ui_font: Option<FontChoice>,
     pub(crate) ui_font_size: u8,
     pub(crate) breadcrumb_font_size: u8,
+    /// Where New note puts notes (`None`: the default, see `notes_folder`).
+    pub(crate) notes_folder: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
@@ -119,11 +121,22 @@ impl Default for Settings {
             ui_font: None,
             ui_font_size: DEFAULT_FONT_SIZE,
             breadcrumb_font_size: DEFAULT_BREADCRUMB_FONT_SIZE,
+            notes_folder: None,
         }
     }
 }
 
 impl Settings {
+    /// The folder New note writes to: the setting, else "edittr notes" in Documents.
+    pub(crate) fn notes_folder(&self) -> std::path::PathBuf {
+        self.notes_folder.clone().unwrap_or_else(|| {
+            dirs::document_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("edittr notes")
+        })
+    }
+
     pub(crate) fn load() -> Self {
         dirs::config_dir().map(|dir| Self::load_from(&dir)).unwrap_or_default()
     }
@@ -240,6 +253,10 @@ impl Settings {
                 settings.sticky_shown = Kinds::ALL.iter().filter(|kind| !hidden.contains(kind)).collect();
                 continue;
             }
+            if key == "notes_folder" {
+                settings.notes_folder = (!value.trim().is_empty()).then(|| value.trim().into());
+                continue;
+            }
             if key == "tab_size" {
                 if let Ok(n) = value.parse::<usize>()
                     && (1..=16).contains(&n)
@@ -314,6 +331,7 @@ impl Settings {
                             | "restore_previous_session"
                             | "reopen_last_folder"
                             | "tab_size"
+                            | "notes_folder"
                             | "editor_font"
                             | "editor_font_size"
                             | "ui_font"
@@ -364,6 +382,9 @@ impl Settings {
         text.push_str(&format!("restore_previous_session={}\n", self.restore_previous_session));
         text.push_str(&format!("reopen_last_folder={}\n", self.reopen_last_folder));
         text.push_str(&format!("tab_size={}\n", self.tab_size));
+        if let Some(folder) = &self.notes_folder {
+            text.push_str(&format!("notes_folder={}\n", folder.display()));
+        }
         for (key, font, size) in [
             ("editor_font", &self.editor_font, self.editor_font_size),
             ("ui_font", &self.ui_font, self.ui_font_size),

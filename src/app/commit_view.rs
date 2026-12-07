@@ -213,6 +213,14 @@ impl CommitView {
         }
     }
 
+    /// The shown change's focused pane (or inline patch): what Ctrl+F and Ctrl+G act on.
+    pub(super) fn focused_doc(&mut self) -> Option<&mut super::Doc> {
+        match self.diffs.front_mut() {
+            Some((_, Ok(diff))) => diff.find_target(),
+            _ => None,
+        }
+    }
+
     fn show_detail(&mut self, ui: &mut egui::Ui, commit: &Commit, root: &Path, vcs: Vcs, stash: bool, cx: &ViewCx) -> Option<Definition> {
         if self.hash != commit.hash {
             self.clear_selection();

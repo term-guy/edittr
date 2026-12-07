@@ -332,6 +332,10 @@ impl App {
             Command::SelectionHistory => self.active_history(true),
             Command::CopyLineReference => self.copy_line_reference(),
             Command::MarkdownPreview => self.open_markdown_preview(self.active),
+            Command::NewNote => self.new_note(),
+            Command::CopyForJira => self.copy_for_jira(false),
+            Command::CopyJiraMarkup => self.copy_for_jira(true),
+            Command::CopyNoteImages => self.copy_note_images(),
             Command::SelectForComparison => {
                 if let Some(path) = self.active_path().map(Path::to_owned) {
                     self.select_for_compare(path);

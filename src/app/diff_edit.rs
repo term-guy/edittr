@@ -128,6 +128,10 @@ impl LiveDiff {
         }
     }
 
+    pub(super) fn has_find_target(&self) -> bool {
+        self.focus_left || self.right.is_some()
+    }
+
     fn update(&mut self, right: &Doc, dark: bool, ignore_eol: bool, changes_only: bool) {
         let key = (right.id, right.version, dark, ignore_eol, changes_only);
         if self.key == Some(key) {

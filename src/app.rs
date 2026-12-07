@@ -18,6 +18,7 @@ mod lsp_edit;
 mod markdown_preview;
 mod navigation;
 mod new_file;
+mod notes;
 mod outline;
 mod problems;
 mod rename_file;
@@ -409,6 +410,13 @@ impl DiffTab {
         self.live.as_mut()?.find_target()
     }
 
+    fn has_find_target(&self) -> bool {
+        if self.inline {
+            return self.inline_doc.is_some();
+        }
+        self.live.as_ref().is_some_and(|live| live.has_find_target())
+    }
+
     /// There are changes to stage / unstage hunk by hunk.
     fn has_changes(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.has_changes())
@@ -625,6 +633,8 @@ pub struct App {
     /// The split editor's own find bar.
     split_find: find::Find,
     preview: Option<markdown_preview::Preview>,
+    /// Pasted images waiting for their names (notes.rs).
+    image_paste: Option<notes::ImagePaste>,
     /// Hover info, completion, references.
     assist: assist::Assist,
     call_hierarchy: Option<call_hierarchy::CallHierarchy>,
@@ -767,6 +777,7 @@ impl App {
             split_focused: false,
             split_find: Default::default(),
             preview: None,
+            image_paste: None,
             assist: Default::default(),
             call_hierarchy: None,
             last_caret: None,
@@ -2594,6 +2605,13 @@ impl App {
                 if icon_button(ui, ic::FOLDER_PLUS).on_hover_text("New folder").clicked() {
                     self.run_command(Command::NewFolder);
                 }
+                let new_note = commands::entry(Command::NewNote);
+                if icon_button(ui, ic::PENCIL_SIMPLE)
+                    .on_hover_text(format!("{} ({})", new_note.title, new_note.shortcut_text(ui.ctx())))
+                    .clicked()
+                {
+                    self.run_command(Command::NewNote);
+                }
                 let new_file = commands::entry(Command::NewFile);
                 if icon_button(ui, ic::FILE_PLUS)
                     .on_hover_text(format!("{} ({})", new_file.title, new_file.shortcut_text(ui.ctx())))
@@ -2648,6 +2666,13 @@ impl App {
                 .clicked()
             {
                 self.run_command(Command::NewFile);
+            }
+            if ui
+                .add(egui::Button::new(format!("{} New Note", ic::PENCIL_SIMPLE)).min_size(egui::vec2(220.0, 30.0)))
+                .on_hover_text("A Markdown note in your notes folder, with its preview")
+                .clicked()
+            {
+                self.run_command(Command::NewNote);
             }
             if ui
                 .add(egui::Button::new(format!("{} New Window", ic::APP_WINDOW)).min_size(egui::vec2(220.0, 30.0)))
@@ -3350,6 +3375,7 @@ impl App {
                         || self.search_replace.confirming()
                         || self.c_flags.is_open()
                         || self.goto_line.is_some()
+                        || self.image_paste.is_some()
                         || rename_open;
                     // While the split has focus, its own find bar takes F3 / Enter / Esc.
                     self.find.bar(ui, doc, dialog_open || (self.split.is_some() && self.split_focused));
@@ -3369,6 +3395,13 @@ impl App {
                         && let Some(scopes) = self.outline.sticky_scopes((doc.id, doc.version))
                     {
                         doc.ed.set_sticky_outline(doc.version, scopes);
+                    }
+                    let (message, paste) = notes::paste_images(ui, ui.make_persistent_id(("editor", doc.id, 0u8)), doc);
+                    if let Some(message) = message {
+                        self.message = message;
+                    }
+                    if paste.is_some() {
+                        self.image_paste = paste;
                     }
                     let out = editor(
                         ui,
@@ -3681,6 +3714,7 @@ impl App {
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.goto_line_dialog(ctx);
         self.new_entry_dialog(ctx);
+        self.image_paste_dialog(ctx);
         self.lsp_edit_ui(ctx);
         self.graph_dialog(ctx);
         self.stash_dialog(ctx);

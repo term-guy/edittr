@@ -25,6 +25,7 @@ mod hex;
 mod highlight;
 mod icons;
 mod installer;
+mod jira;
 mod large;
 mod lsp;
 mod makeflags;

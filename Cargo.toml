@@ -14,7 +14,10 @@ skrifa = "0.44.0"
 # src/highlight.rs drives it directly (incremental), for the editor and diffs.
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 flate2 = "1.1.11"
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# Markdown preview images and pasted images (src/app/notes.rs).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# Rich (HTML) clipboard and file lists for notes; eframe already links it.
+arboard = { version = "3.6", default-features = false }
 notify = "8.2"
 quick-xml = { version = "0.42.0", features = ["serialize"] }
 regex = "1.13.2"
@@ -29,7 +32,7 @@ ureq = { version = "3.5.2", features = ["platform-verifier", "win-system-proxy"]
 url = "2.5.9"
 yaml-rust = "0.4.5"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 trash = "5.4.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -44,7 +47,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [features]
 # Screenshot tour for docs/testing: see src/app/tour.rs.
-tour = ["dep:image"]
+tour = []
 
 [profile.release]
 opt-level = 3

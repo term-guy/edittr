@@ -9,6 +9,8 @@ pub(crate) struct Style {
     pub italic: bool,
     pub code: bool,
     pub link: Option<String>,
+    /// Inside an image: the text is its alt text, kept with the image block.
+    pub image: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,6 +42,11 @@ pub(crate) enum Content {
         cells: Vec<Vec<Span>>,
     },
     Rule,
+    /// An image on its own row, after the text of its paragraph.
+    Image {
+        url: String,
+        alt: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -57,6 +64,7 @@ pub(crate) fn parse(source: &str) -> Vec<Block> {
         events: events.peekable(),
         breaks: source.match_indices('\n').map(|(index, _)| index).collect(),
         blocks: Vec::new(),
+        images: Vec::new(),
     };
     parser.read(None, 0, 0, None);
     parser.blocks
@@ -66,6 +74,8 @@ struct Blocks<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> {
     events: Peekable<I>,
     breaks: Vec<usize>,
     blocks: Vec<Block>,
+    /// Images (address, alt text) of the inline content being read.
+    images: Vec<(String, String)>,
 }
 
 impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
@@ -114,21 +124,35 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
                     // Tight lists omit the Paragraph start/end events.
                     let mut spans = Vec::new();
                     let mut styles = vec![Style::default()];
-                    Self::span(event, &mut spans, &mut styles, &mut marker);
+                    self.span(event, &mut spans, &mut styles, &mut marker);
                     self.more_inline(None, &mut marker, &mut spans, &mut styles);
-                    if spans.is_empty() {
+                    if spans.is_empty() && self.images.is_empty() {
                         continue;
                     }
                     Content::Text { heading: 0, spans }
                 }
             };
-            self.blocks.push(Block {
-                line,
-                indent,
-                quotes,
-                marker: marker.take(),
-                content,
-            });
+            let images = std::mem::take(&mut self.images);
+            let only_images = !images.is_empty()
+                && matches!(&content, Content::Text { spans, .. } if spans.iter().all(|span| span.text.trim().is_empty()));
+            if !only_images {
+                self.blocks.push(Block {
+                    line,
+                    indent,
+                    quotes,
+                    marker: marker.take(),
+                    content,
+                });
+            }
+            for (url, alt) in images {
+                self.blocks.push(Block {
+                    line,
+                    indent,
+                    quotes,
+                    marker: marker.take(),
+                    content: Content::Image { url, alt },
+                });
+            }
         }
     }
 
@@ -156,7 +180,20 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
         while let Some((event, range)) = self.events.next() {
             match event {
                 Event::Start(Tag::TableHead | Tag::TableRow) => line = self.line(range.start),
-                Event::Start(Tag::TableCell) => cells.push(self.inline(Some(TagEnd::TableCell), &mut None)),
+                Event::Start(Tag::TableCell) => {
+                    let mut cell = self.inline(Some(TagEnd::TableCell), &mut None);
+                    // Images in a cell stay its text.
+                    for (_, alt) in std::mem::take(&mut self.images) {
+                        cell.push(Span {
+                            text: alt,
+                            style: Style {
+                                italic: true,
+                                ..Style::default()
+                            },
+                        });
+                    }
+                    cells.push(cell);
+                }
                 Event::End(tag @ (TagEnd::TableHead | TagEnd::TableRow)) => {
                     self.blocks.push(Block {
                         line,
@@ -217,13 +254,19 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
             {
                 break;
             }
-            Self::span(event, spans, styles, marker);
+            self.span(event, spans, styles, marker);
         }
     }
 
-    fn span(event: Event<'_>, spans: &mut Vec<Span>, styles: &mut Vec<Style>, marker: &mut Option<Marker>) {
+    fn span(&mut self, event: Event<'_>, spans: &mut Vec<Span>, styles: &mut Vec<Style>, marker: &mut Option<Marker>) {
         let mut style = styles.last().cloned().unwrap_or_default();
         let text = match event {
+            Event::Text(text) if style.image => {
+                if let Some((_, alt)) = self.images.last_mut() {
+                    alt.push_str(&text);
+                }
+                return;
+            }
             Event::Text(text) | Event::InlineHtml(text) => text.into_string(),
             Event::Code(code) => {
                 style.code = true;
@@ -238,7 +281,11 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
             Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Link { .. } | Tag::Image { .. })) => {
                 match tag {
                     Tag::Strong => style.bold = true,
-                    Tag::Emphasis | Tag::Image { .. } => style.italic = true,
+                    Tag::Emphasis => style.italic = true,
+                    Tag::Image { dest_url, .. } => {
+                        self.images.push((dest_url.into_string(), String::new()));
+                        style.image = true;
+                    }
                     Tag::Link { dest_url, .. } => style.link = Some(dest_url.into_string()),
                     _ => unreachable!(),
                 }
@@ -280,7 +327,18 @@ mod tests {
         );
         assert!(spans.iter().any(|span| span.text == "code" && span.style.code));
         assert!(spans.iter().any(|span| span.style.link.as_deref() == Some("https://example.com")));
-        assert!(spans.iter().any(|span| span.text == "alt"));
+        assert!(!spans.iter().any(|span| span.text == "alt"));
+        assert!(matches!(&doc[2].content, Content::Image { url, alt } if url == "image.png" && alt == "alt"));
+    }
+
+    #[test]
+    fn an_image_alone_is_just_an_image_block() {
+        let doc = parse("Intro\n\n![shot](images/a.png)\n\n- ![b](b.png)\n");
+        assert_eq!(doc.len(), 3);
+        assert_eq!(doc[1].line, 2);
+        assert!(matches!(&doc[1].content, Content::Image { url, .. } if url == "images/a.png"));
+        assert_eq!(doc[2].marker, Some(Marker::Bullet));
+        assert!(matches!(&doc[2].content, Content::Image { url, .. } if url == "b.png"));
     }
 
     #[test]
