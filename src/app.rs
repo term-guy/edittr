@@ -16,6 +16,7 @@ mod gutter;
 mod hex_view;
 mod lsp_edit;
 mod markdown_preview;
+mod md_toolbar;
 mod navigation;
 mod new_file;
 mod notes;
@@ -633,8 +634,13 @@ pub struct App {
     /// The split editor's own find bar.
     split_find: find::Find,
     preview: Option<markdown_preview::Preview>,
+    /// The file manager showing a file (`reveal.rs`): an error message if it failed.
+    reveal_rx: Option<Receiver<Result<(), String>>>,
     /// Pasted images waiting for their names (notes.rs).
     image_paste: Option<notes::ImagePaste>,
+    /// Toolbar "Insert image…" for this document: the file dialog runs where the window is known.
+    insert_image_request: Option<u64>,
+    md_table: md_toolbar::TableSize,
     /// Hover info, completion, references.
     assist: assist::Assist,
     call_hierarchy: Option<call_hierarchy::CallHierarchy>,
@@ -777,7 +783,10 @@ impl App {
             split_focused: false,
             split_find: Default::default(),
             preview: None,
+            reveal_rx: None,
             image_paste: None,
+            insert_image_request: None,
+            md_table: Default::default(),
             assist: Default::default(),
             call_hierarchy: None,
             last_caret: None,
@@ -900,6 +909,12 @@ impl App {
     fn request_open_folder(&mut self, new_window: bool) {
         self.open_folder_requested = true;
         self.open_folder_in_new_window = new_window;
+    }
+
+    /// Show `path` selected in Finder / File Explorer / the Linux file manager.
+    pub(super) fn reveal_in_file_manager(&mut self, path: &Path) {
+        let path = path.to_owned();
+        self.reveal_rx = Some(background(&self.ctx, move || crate::reveal::reveal(&path)));
     }
 
     /// Starts another edittr process: an empty window, or one showing `folder`.
@@ -1229,6 +1244,9 @@ impl App {
             self.save_settings(ctx);
         }
         self.poll_open_files();
+        if let Some(Err(err)) = receive(&mut self.reveal_rx) {
+            self.message = err;
+        }
         self.poll_file_history();
         self.poll_hex_tabs(ctx);
         self.poll_goto();
@@ -2833,6 +2851,10 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button(crate::reveal::LABEL).clicked() {
+                            self.reveal_in_file_manager(&path);
+                            ui.close();
+                        }
                         self.file_history_menu(ui, &path, false);
                         if let Some(rel) = self.root.as_deref().and_then(|root| workspace::relative_path(root, &path)) {
                             let enabled = workspace::valid_folder(&rel) && !workspace::is_ignored(&rel, &self.ignored);
@@ -2858,6 +2880,10 @@ impl App {
                         *open = Some(path.clone());
                     }
                     row.context_menu(|ui| {
+                        if ui.button(crate::reveal::LABEL).clicked() {
+                            self.reveal_in_file_manager(&path);
+                            ui.close();
+                        }
                         self.file_history_menu(ui, &path, true);
                         self.explorer_delete_menu(ui, &path, is_dir);
                     });
@@ -3182,6 +3208,8 @@ impl App {
                             item(ui, "Copy Path", true, TabMenu::Copy(p.display().to_string()));
                             let rel = self.display_path(p);
                             item(ui, "Copy Relative Path", true, TabMenu::Copy(rel));
+                            let saved = !matches!(tab, Tab::File(doc) if doc.untitled);
+                            item(ui, crate::reveal::LABEL, saved, TabMenu::Reveal(p.clone()));
                         }
                     });
                     if icon_button(ui, ic::X).on_hover_text("Close (Ctrl/Cmd+W)").clicked() {
@@ -3216,6 +3244,7 @@ impl App {
             Some(TabMenu::History(path)) => self.open_file_history(&path, None),
             Some(TabMenu::SelectForCompare(path)) => self.select_for_compare(path),
             Some(TabMenu::Compare(path)) => self.compare_with_selected(path),
+            Some(TabMenu::Reveal(path)) => self.reveal_in_file_manager(&path),
             None => {}
         }
     }
@@ -3338,6 +3367,7 @@ impl App {
         let mut view_memory = false;
         let mut stash_definition = None;
         let mut large_definition = None;
+        let mut toolbar_action = None;
         // Diagnostics of the active file, for squiggles (collected before borrowing the tab).
         let diags = self.squiggles_for(active, ui.visuals());
         // The completion popup takes its keys before the editor sees them.
@@ -3378,6 +3408,10 @@ impl App {
                         || self.image_paste.is_some()
                         || rename_open;
                     // While the split has focus, its own find bar takes F3 / Enter / Esc.
+                    if notes::is_markdown(doc) && !doc.read_only {
+                        let preview_open = self.preview.as_ref().is_some_and(|p| p.doc == doc.id);
+                        toolbar_action = md_toolbar::toolbar(ui, &mut self.md_table, preview_open);
+                    }
                     self.find.bar(ui, doc, dialog_open || (self.split.is_some() && self.split_focused));
                     disk_action = disk_changed_bar(ui, doc);
                     view_memory = hex_view::firmware_bar(ui, doc);
@@ -3501,6 +3535,9 @@ impl App {
         }
         if let Some(p) = open_path {
             self.open_file(&p);
+        }
+        if let Some(md_toolbar::ToolbarAction::Run(command)) = toolbar_action {
+            self.run_command(command);
         }
         if let Some(action) = disk_action {
             self.disk_changed(active, action);
@@ -4071,6 +4108,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.open_requested_folder(frame);
         self.save_as_dialog(frame);
+        self.insert_image_dialog(frame);
         self.dialogs(&ctx);
         self.sync_active_document();
         self.refresh_outline();
@@ -4694,6 +4732,7 @@ enum TabMenu {
     History(PathBuf),
     SelectForCompare(PathBuf),
     Compare(PathBuf),
+    Reveal(PathBuf),
 }
 
 /// (added, removed) text colors.

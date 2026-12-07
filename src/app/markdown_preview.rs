@@ -4,7 +4,7 @@ use egui::text::LayoutJob;
 
 #[derive(Default)]
 pub(super) struct Preview {
-    doc: u64,
+    pub(super) doc: u64,
     version: Option<u64>,
     rx: Option<Receiver<(u64, Vec<Block>)>>,
     blocks: Vec<Block>,
@@ -21,6 +21,31 @@ pub(super) struct Preview {
 #[derive(Default)]
 pub(super) struct Images {
     map: HashMap<PathBuf, Image>,
+    /// Chosen in an image's right-click menu, handled by the app after drawing.
+    action: Option<(ImageAction, PathBuf)>,
+    /// An image being decoded at full size for Copy image.
+    copying: Option<Receiver<Result<arboard::ImageData<'static>, String>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ImageAction {
+    /// The pixels, to paste into Jira, chats or image editors.
+    Copy,
+    /// The file, to attach it or paste it in a file manager.
+    CopyFile,
+    /// Every local image of the note, as files.
+    CopyAll,
+    Open,
+}
+
+/// The whole image, for the clipboard (the preview's copy may be scaled down).
+fn clipboard_image(path: &Path) -> Result<arboard::ImageData<'static>, String> {
+    let rgba = image::open(path).map_err(|err| err.to_string())?.to_rgba8();
+    Ok(arboard::ImageData {
+        width: rgba.width() as usize,
+        height: rgba.height() as usize,
+        bytes: rgba.into_raw().into(),
+    })
 }
 
 enum Image {
@@ -122,6 +147,12 @@ impl App {
             return false;
         };
         preview.update(doc, ui.ctx());
+        if let Some(result) = receive(&mut preview.images.copying) {
+            self.message = match result.and_then(notes::copy_image) {
+                Ok(()) => "Image copied: paste it into Jira (it's attached and shown there)".into(),
+                Err(err) => format!("Could not copy the image: {err}"),
+            };
+        }
         let mut close = false;
         egui::Panel::right("split-pane")
             .resizable(true)
@@ -152,6 +183,30 @@ impl App {
                     preview.editor_top = Some(line);
                 }
             });
+        let action = self.preview.as_mut().and_then(|preview| {
+            let action = preview.images.action.take()?;
+            if action.0 == ImageAction::Copy {
+                let path = action.1.clone();
+                preview.images.copying = Some(background(ui.ctx(), move || clipboard_image(&path)));
+            }
+            Some(action)
+        });
+        match action {
+            Some((ImageAction::Copy, _)) => self.message = "Copying the image…".into(),
+            Some((ImageAction::CopyFile, path)) => {
+                self.message = match notes::copy_files(std::slice::from_ref(&path)) {
+                    Ok(()) => format!("Copied the file {}", path.display()),
+                    Err(err) => format!("Could not copy the file: {err}"),
+                };
+            }
+            Some((ImageAction::CopyAll, _)) => *command = Some(Command::CopyNoteImages),
+            Some((ImageAction::Open, path)) => {
+                if let Ok(url) = url::Url::from_file_path(&path) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            None => {}
+        }
         if close {
             self.preview = None;
         }
@@ -394,12 +449,35 @@ fn image_ui(ui: &mut egui::Ui, doc: &Path, url: &str, alt: &str, images: &mut Im
             let response = ui
                 .add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click()))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{label}\nClick to open"));
-            if response.clicked()
-                && let Ok(url) = url::Url::from_file_path(&file)
-            {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                .on_hover_text(format!("{label}\nClick to open, right-click to copy"));
+            if response.clicked() {
+                images.action = Some((ImageAction::Open, file.clone()));
             }
+            response.context_menu(|ui| {
+                for (action, label, hint) in [
+                    (
+                        ImageAction::Copy,
+                        "Copy image",
+                        "The picture itself: pasting it into Jira attaches and shows it",
+                    ),
+                    (
+                        ImageAction::CopyFile,
+                        "Copy image file",
+                        "The file, to attach it or paste it in a folder",
+                    ),
+                    (
+                        ImageAction::CopyAll,
+                        "Copy all images of this note",
+                        "Every image file the note shows",
+                    ),
+                    (ImageAction::Open, "Open image", "In the system's image viewer"),
+                ] {
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        images.action = Some((action, file.clone()));
+                        ui.close();
+                    }
+                }
+            });
         }
     }
 }
@@ -475,6 +553,70 @@ fn preview_link(path: &Path, link: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_click_on_an_image_offers_copy() {
+        let dir = std::env::temp_dir().join(format!("edittr-preview-menu-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let file = dir.join("images/shot.png");
+        image::save_buffer(&file, &[255u8; 3000 * 2 * 4], 3000, 2, image::ColorType::Rgba8).unwrap();
+        // Copy image takes the whole picture, not the preview's scaled-down copy.
+        assert_eq!(clipboard_image(&file).unwrap().width, 3000);
+
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("shot", egui::ColorImage::filled([200, 100], Color32::RED), Default::default());
+        let mut images = Images::default();
+        images.map.insert(file.clone(), Image::Ready(texture));
+        let doc = dir.join("note.md");
+        let mut rect = egui::Rect::NOTHING;
+        let frame = |events: Vec<egui::Event>, images: &mut Images, rect: &mut egui::Rect| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    *rect = ui.scope(|ui| image_ui(ui, &doc, "images/shot.png", "shot", images)).response.rect;
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |pos: egui::Pos2, button: egui::PointerButton| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        frame(vec![], &mut images, &mut rect);
+        frame(click(rect.center(), egui::PointerButton::Secondary), &mut images, &mut rect);
+        let texts = frame(vec![], &mut images, &mut rect);
+        let (_, button) = texts.iter().find(|(text, _)| text == "Copy image").expect("menu shows Copy image");
+        assert!(texts.iter().any(|(text, _)| text == "Copy image file"));
+        let at = button.center();
+        frame(click(at, egui::PointerButton::Primary), &mut images, &mut rect);
+        assert_eq!(images.action, Some((ImageAction::Copy, file)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn renders_visible_blocks_after_a_source_position_jump() {

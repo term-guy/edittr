@@ -245,6 +245,10 @@ impl App {
             {
                 continue;
             }
+            // Markdown shortcuts (Ctrl+B, ...) only apply in Markdown files: elsewhere the keys stay free.
+            if matches!(command.id, Command::Markdown(_)) && !self.markdown_active() {
+                continue;
+            }
             if ctx.input_mut(|input| command.consume(input)) {
                 self.run_command(command.id);
             }
@@ -336,6 +340,12 @@ impl App {
             Command::CopyForJira => self.copy_for_jira(false),
             Command::CopyJiraMarkup => self.copy_for_jira(true),
             Command::CopyNoteImages => self.copy_note_images(),
+            Command::Markdown(action) => self.markdown_format(action),
+            Command::InsertImage => self.request_insert_image(),
+            Command::RevealInFileManager => match self.active_path().map(Path::to_owned) {
+                Some(path) if path.exists() => self.reveal_in_file_manager(&path),
+                _ => self.message = "Save the file first: it isn't on disk yet".into(),
+            },
             Command::SelectForComparison => {
                 if let Some(path) = self.active_path().map(Path::to_owned) {
                     self.select_for_compare(path);

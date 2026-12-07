@@ -25,6 +25,16 @@ fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboar
     })
 }
 
+/// Put an image's pixels on the clipboard.
+pub(super) fn copy_image(image: arboard::ImageData<'static>) -> Result<(), String> {
+    with_clipboard(|c| c.set_image(image))
+}
+
+/// Put files on the clipboard, as a file manager copies them.
+pub(super) fn copy_files(files: &[PathBuf]) -> Result<(), String> {
+    with_clipboard(|c| c.set().file_list(files))
+}
+
 /// Local date and time: (year, month, day, hour, minute, second).
 fn local_now() -> (i64, u32, u32, u32, u32, u32) {
     let utc = blame::now();
@@ -87,7 +97,7 @@ fn link_safe(stem: &str) -> String {
     if safe.trim_matches('-').is_empty() { "image".into() } else { safe }
 }
 
-fn is_markdown(doc: &Doc) -> bool {
+pub(super) fn is_markdown(doc: &Doc) -> bool {
     matches!(doc.ext().as_str(), "md" | "markdown")
 }
 
@@ -237,6 +247,11 @@ pub(super) fn paste_images(ui: &egui::Ui, id: egui::Id, doc: &Doc) -> (Option<St
             None,
         );
     }
+    (None, Some(ask_names(doc, dir, sources)))
+}
+
+/// The name dialog for images going into `dir` for `doc`, with suggested names.
+fn ask_names(doc: &Doc, dir: PathBuf, sources: Vec<Source>) -> ImagePaste {
     let (year, month, day, hour, minute, second) = local_now();
     let stamp = format!("screenshot-{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}");
     let heading = heading_slug(&doc.text, doc.ed.primary().head);
@@ -263,14 +278,13 @@ pub(super) fn paste_images(ui: &egui::Ui, id: egui::Id, doc: &Doc) -> (Option<St
             }
         })
         .collect();
-    let paste = ImagePaste {
+    ImagePaste {
         doc: doc.id,
         dir,
         images,
         error: None,
         focused: false,
-    };
-    (None, Some(paste))
+    }
 }
 
 impl ImagePaste {
@@ -463,6 +477,49 @@ impl App {
         doc.goto = Some((caret, caret));
     }
 
+    /// Toolbar "Insert image…": pick image files (the dialog needs the window), then name them.
+    pub(super) fn insert_image_dialog(&mut self, frame: &eframe::Frame) {
+        let Some(id) = self.insert_image_request.take() else { return };
+        let Some(doc) = self.tabs.iter().find_map(|t| match t {
+            Tab::File(doc) if doc.id == id => Some(doc),
+            _ => None,
+        }) else {
+            return;
+        };
+        if doc.untitled {
+            self.message = "Save the file before adding images: they go in a folder next to it".into();
+            return;
+        }
+        let folder = doc.path.parent().unwrap_or(Path::new(".")).to_owned();
+        let Some(files) = rfd::FileDialog::new()
+            .set_title("Insert image")
+            .add_filter("Images", IMAGE_EXTENSIONS)
+            .set_directory(&folder)
+            .set_parent(frame)
+            .pick_files()
+        else {
+            return;
+        };
+        let dir = folder.join(IMAGES_DIR);
+        let (linked, sources): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| {
+            file.parent()
+                .is_some_and(|p| workspace::plain_path(p) == workspace::plain_path(&dir))
+        });
+        let links: Vec<String> = linked.iter().map(|file| image_link(file)).collect();
+        if !links.is_empty() {
+            self.insert_image_links(id, &links.join("\n\n"));
+        }
+        if !sources.is_empty() {
+            let Some(doc) = self.tabs.iter().find_map(|t| match t {
+                Tab::File(doc) if doc.id == id => Some(doc),
+                _ => None,
+            }) else {
+                return;
+            };
+            self.image_paste = Some(ask_names(doc, dir, sources.into_iter().map(Source::File).collect()));
+        }
+    }
+
     /// The Markdown file the Jira commands act on: the active tab, else the previewed one.
     fn note_tab(&self) -> Option<&Doc> {
         fn markdown(tab: &Tab) -> Option<&Doc> {
@@ -521,7 +578,7 @@ impl App {
             self.message = "This note has no local images".into();
             return;
         }
-        self.message = match with_clipboard(|c| c.set().file_list(&images)) {
+        self.message = match copy_files(&images) {
             Ok(()) => format!("Copied {} image file(s)", images.len()),
             Err(err) => format!("Could not copy the images: {err}"),
         };

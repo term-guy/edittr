@@ -49,6 +49,10 @@ pub(crate) enum Command {
     CopyForJira,
     CopyJiraMarkup,
     CopyNoteImages,
+    RevealInFileManager,
+    /// Formatting in Markdown files (toolbar, Ctrl/Cmd+B, ...); only while one is active.
+    Markdown(crate::md_format::Action),
+    InsertImage,
     SelectForComparison,
     CompareWithSelected,
     Refresh,
@@ -434,6 +438,7 @@ const GO_BACK: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Arr
 #[cfg(not(target_os = "macos"))]
 const GO_FORWARD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight);
 
+use crate::md_format::Action as MdAction;
 use Command::*;
 
 pub(crate) static COMMANDS: &[Entry] = &[
@@ -524,12 +529,48 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(FileHistory, "File History", &[]),
     Entry::new(SelectionHistory, "File History for Selection", &[]),
     Entry::new(CopyLineReference, "Copy line reference (path:line)", &[]),
+    Entry::new(RevealInFileManager, "Reveal active file in the file manager", &[]),
     Entry::new(MarkdownPreview, "Open Preview to the Side", &[]),
     Entry::new(
         NewNote,
         "New note (Markdown)",
         &[KeyboardShortcut::new(CMD.plus(Modifiers::ALT), Key::N)],
     ),
+    Entry::new(Markdown(MdAction::Bold), "Markdown: Bold", &[KeyboardShortcut::new(CMD, Key::B)]),
+    Entry::new(
+        Markdown(MdAction::Italic),
+        "Markdown: Italic",
+        &[KeyboardShortcut::new(CMD, Key::I)],
+    ),
+    Entry::new(
+        Markdown(MdAction::Strikethrough),
+        "Markdown: Strikethrough",
+        &[KeyboardShortcut::new(CMD_SHIFT, Key::X)],
+    ),
+    Entry::new(
+        Markdown(MdAction::InlineCode),
+        "Markdown: Inline code",
+        &[KeyboardShortcut::new(CMD, Key::E)],
+    ),
+    Entry::new(Markdown(MdAction::Link), "Markdown: Link", &[KeyboardShortcut::new(CMD, Key::K)]),
+    Entry::new(Markdown(MdAction::Heading(1)), "Markdown: Heading 1", &[]),
+    Entry::new(Markdown(MdAction::Heading(2)), "Markdown: Heading 2", &[]),
+    Entry::new(Markdown(MdAction::Heading(3)), "Markdown: Heading 3", &[]),
+    Entry::new(Markdown(MdAction::Heading(0)), "Markdown: Normal text (no heading)", &[]),
+    Entry::new(Markdown(MdAction::BulletList), "Markdown: Bulleted list", &[]),
+    Entry::new(Markdown(MdAction::NumberedList), "Markdown: Numbered list", &[]),
+    Entry::new(Markdown(MdAction::TaskList), "Markdown: Task list", &[]),
+    Entry::new(Markdown(MdAction::Quote), "Markdown: Quote", &[]),
+    Entry::new(Markdown(MdAction::CodeBlock), "Markdown: Code block", &[]),
+    Entry::new(Markdown(MdAction::Rule), "Markdown: Horizontal line", &[]),
+    Entry::new(
+        Markdown(MdAction::Table { columns: 3, rows: 2 }),
+        "Markdown: Insert table (or selected lines as a table)",
+        &[],
+    ),
+    Entry::new(InsertImage, "Markdown: Insert image…", &[]),
+    Entry::new(Markdown(MdAction::JiraMention), "Markdown: Jira mention [~user]", &[]),
+    Entry::new(Markdown(MdAction::JiraPanel), "Markdown: Jira panel", &[]),
     Entry::new(CopyForJira, "Markdown: Copy for Jira (rich text with images)", &[]),
     Entry::new(CopyJiraMarkup, "Markdown: Copy as Jira wiki markup", &[]),
     Entry::new(CopyNoteImages, "Markdown: Copy the note's images (to attach them)", &[]),
