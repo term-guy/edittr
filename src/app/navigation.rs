@@ -309,6 +309,10 @@ impl App {
                 self.side = Side::Explorer;
                 self.side_open = true;
             }
+            Command::ShowNotes => {
+                self.side = Side::Notes;
+                self.side_open = true;
+            }
             Command::ToggleSidebar => self.side_open = !self.side_open,
             Command::SourceControl => {
                 self.side = Side::Changes;
@@ -338,6 +342,10 @@ impl App {
             Command::MarkdownPreview => self.open_markdown_preview(self.active),
             Command::NewNote => self.new_note(),
             Command::CopyForJira => self.copy_for_jira(false),
+            Command::CopyForJiraReset => {
+                self.jira_steps = None;
+                self.message = "Copy for Jira starts over: the next copy is the text with the first image".into();
+            }
             Command::CopyJiraMarkup => self.copy_for_jira(true),
             Command::CopyNoteImages => self.copy_note_images(),
             Command::Markdown(action) => self.markdown_format(action),

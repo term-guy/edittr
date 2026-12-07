@@ -37,7 +37,7 @@ fn hint(text: &str, command: Command, ctx: &egui::Context) -> String {
 fn button(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, tip: &str, action: Action, out: &mut Option<ToolbarAction>) {
     let command = Command::Markdown(action);
     if ui
-        .add(egui::Button::new(label).frame(false).min_size(egui::vec2(24.0, 22.0)))
+        .add(egui::Button::new(label).min_size(egui::vec2(26.0, 22.0)))
         .on_hover_text(hint(tip, command, ui.ctx()))
         .clicked()
     {
@@ -54,11 +54,18 @@ fn menu_item(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, action: Acti
 
 /// The toolbar row; returns the chosen action.
 /// `preview_open`: the preview (with its own Copy for Jira) is showing.
-pub(super) fn toolbar(ui: &mut egui::Ui, table: &mut TableSize, preview_open: bool) -> Option<ToolbarAction> {
+/// `jira_label`: the Copy for Jira button's text (it says which image comes next).
+pub(super) fn toolbar(
+    ui: &mut egui::Ui,
+    table: &mut TableSize,
+    preview_open: bool,
+    jira_label: &str,
+    jira_pending: bool,
+) -> Option<ToolbarAction> {
     let mut out = None;
     // Wraps onto more rows when the editor is narrow (e.g. next to the preview).
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = 3.0;
         ui.menu_button(format!("Heading {}", ic::CARET_DOWN), |ui| {
             menu_item(ui, "Normal text", Action::Heading(0), &mut out);
             for (level, size) in [(1u8, 20.0), (2, 18.0), (3, 16.0), (4, 15.0), (5, 14.0), (6, 13.0)] {
@@ -85,7 +92,7 @@ pub(super) fn toolbar(ui: &mut egui::Ui, table: &mut TableSize, preview_open: bo
         button(ui, RichText::new("</>").monospace(), "Inline code", Action::InlineCode, &mut out);
         button(ui, "Link", "Link", Action::Link, &mut out);
         if ui
-            .add(egui::Button::new("Image").frame(false).min_size(egui::vec2(24.0, 22.0)))
+            .add(egui::Button::new("Image").min_size(egui::vec2(26.0, 22.0)))
             .on_hover_text("Insert image files (copied to the images folder next to this file). Pasting images also works.")
             .clicked()
         {
@@ -136,14 +143,26 @@ pub(super) fn toolbar(ui: &mut egui::Ui, table: &mut TableSize, preview_open: bo
         if !preview_open {
             ui.separator();
             if ui
-                .add(egui::Button::new(format!("{} Copy for Jira", ic::FILES)).frame(false))
-                .on_hover_text("Copy as rich text with images, with Jira wiki markup as plain text")
+                .add(egui::Button::new(format!("{} {jira_label}", ic::FILES)))
+                .on_hover_text(
+                    "Copies the note as rich text with its first image (Jira keeps one pasted image) and placeholders \
+                 for the others; press again to copy each next image and paste it over its placeholder. \
+                 The plain-text version is Jira wiki markup.",
+                )
                 .clicked()
             {
                 out = Some(ToolbarAction::Run(Command::CopyForJira));
             }
+            if jira_pending
+                && ui
+                    .add(egui::Button::new(ic::ARROW_U_UP_LEFT))
+                    .on_hover_text("Start over: the next Copy for Jira copies the text and the first image again")
+                    .clicked()
+            {
+                out = Some(ToolbarAction::Run(Command::CopyForJiraReset));
+            }
             if ui
-                .add(egui::Button::new(format!("{} Preview", ic::EYE)).frame(false))
+                .add(egui::Button::new(format!("{} Preview", ic::EYE)))
                 .on_hover_text("Open the preview to the side")
                 .clicked()
             {
@@ -223,6 +242,80 @@ mod tests {
         );
         frame.textures_delta.clear();
         left
+    }
+
+    #[test]
+    fn copy_for_jira_steps_through_the_images() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let dir = std::env::temp_dir();
+        app.add_file_tab(&dir.join("steps.md"), "text".into(), false, Encoding::default());
+        let Tab::File(doc) = &app.tabs[0] else { unreachable!() };
+        let (id, version) = (doc.id, doc.version);
+        assert_eq!(app.jira_label(id), "Copy for Jira");
+        // As left by copying the text with image 1 of 3 (that step uses the real clipboard).
+        app.jira_steps = Some(notes::JiraSteps::new(
+            id,
+            version,
+            vec![dir.join("a.png"), dir.join("b.png"), dir.join("c.png")],
+        ));
+        assert_eq!(app.jira_label(id), "Copy image 2/3 for Jira");
+        app.copy_for_jira(false);
+        assert!(app.jira_image.is_some(), "copies image 2");
+        assert_eq!(app.jira_label(id), "Copy image 3/3 for Jira");
+        assert!(app.jira_pending(id));
+        app.run_command(Command::CopyForJiraReset);
+        assert!(!app.jira_pending(id), "reset starts over");
+        app.jira_steps = Some(notes::JiraSteps::new(
+            id,
+            version,
+            vec![dir.join("a.png"), dir.join("b.png"), dir.join("c.png")],
+        ));
+        app.copy_for_jira(false);
+        app.copy_for_jira(false);
+        assert_eq!(app.jira_label(id), "Copy for Jira", "all images copied");
+        assert!(app.jira_steps.is_none());
+        // Editing the note starts over.
+        app.jira_steps = Some(notes::JiraSteps::new(id, version, vec![dir.join("a.png"), dir.join("b.png")]));
+        if let Tab::File(doc) = &mut app.tabs[0] {
+            doc.version += 1;
+        }
+        assert_eq!(app.jira_label(id), "Copy for Jira");
+        app.jira_image = None;
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn preview_follows_the_active_markdown_tab() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let dir = std::env::temp_dir();
+        for name in ["a.md", "main.rs", "b.md"] {
+            app.add_file_tab(&dir.join(name), "text".into(), false, Encoding::default());
+        }
+        let id = |app: &App, i: usize| match &app.tabs[i] {
+            Tab::File(doc) => doc.id,
+            _ => unreachable!(),
+        };
+        app.open_markdown_preview(0);
+        assert_eq!(app.preview_doc(), Some(id(&app, 0)));
+        app.activate_tab(2);
+        app.follow_markdown_tab();
+        assert_eq!(app.preview_doc(), Some(id(&app, 2)), "another Markdown file: the preview shows it");
+        app.activate_tab(1);
+        app.follow_markdown_tab();
+        assert_eq!(app.preview_doc(), None, "hidden for a non-Markdown file");
+        app.activate_tab(0);
+        app.follow_markdown_tab();
+        assert_eq!(app.preview_doc(), Some(id(&app, 0)), "back for a Markdown file");
+        // Closed by the user (or replaced by the split): it stays closed.
+        app.show_in_split(1);
+        app.activate_tab(2);
+        app.follow_markdown_tab();
+        assert_eq!(app.preview_doc(), None);
+        drop(app);
+        worker.join().unwrap();
     }
 
     #[test]

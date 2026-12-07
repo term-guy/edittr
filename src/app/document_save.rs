@@ -73,6 +73,10 @@ impl App {
 
     /// Save tab `index`; an Untitled tab asks for a file name first.
     pub(super) fn save_doc(&mut self, index: usize) {
+        if matches!(self.tabs.get(index), Some(Tab::File(doc)) if doc.path.starts_with(self.settings.notes_folder())) {
+            // A note's title may have changed.
+            self.notes_panel.mark_stale();
+        }
         if matches!(self.tabs.get(index), Some(Tab::File(doc)) if doc.untitled) {
             self.request_save_as(index);
             return;

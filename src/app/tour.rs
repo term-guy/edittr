@@ -55,6 +55,7 @@ const STEPS: &[&str] = &[
     "file-history-diff",
     "markdown-preview",
     "paste-image-name",
+    "notes-view",
     "hex-view",
     "hex-comparison",
 ];
@@ -451,7 +452,7 @@ impl Tour {
             "markdown-preview" => {
                 let text = String::from(concat!(
                     "# Markdown Preview\n\n",
-                    "**Bold**, *italic*, and `inline code` with a [link](https://example.com).\n\n",
+                    "**Bold**, *italic*, ~~struck~~ and `inline code` with a [link](https://example.com).\n\n",
                     "- [x] Write the draft\n- [ ] Review the changes\n\n",
                     "> This preview follows the editor as you scroll.\n\n",
                     "```rust\nfn main() {\n    println!(\"Hello!\");\n}\n```\n\n",
@@ -473,7 +474,29 @@ impl Tour {
                 }
                 app.open_markdown_preview(index);
             }
+            "notes-view" => {
+                // Some notes in folders, as the Notes view lists them.
+                app.image_paste = None;
+                let notes = demo.join("tour-notes");
+                for (path, text) in [
+                    ("Login bug.md", "# Login fails after password reset\n"),
+                    ("work/2026-12-07 0930.md", "# Sprint planning\n"),
+                    ("work/2026-12-05 1410.md", "# API rate limits\n"),
+                    ("work/releases/v0.9.md", "# Release checklist\n"),
+                    ("personal/ideas.md", "# Ideas\n"),
+                ] {
+                    let file = notes.join(path);
+                    let _ = std::fs::create_dir_all(file.parent().unwrap());
+                    let _ = std::fs::write(file, text);
+                }
+                let _ = std::fs::create_dir_all(notes.join("images"));
+                app.settings.notes_folder = Some(notes.clone());
+                app.notes_panel.expand(notes.join("work"));
+                app.side = Side::Notes;
+                app.side_open = true;
+            }
             "hex-view" | "hex-comparison" => {
+                app.side = Side::Explorer;
                 app.preview = None;
                 app.side_open = false;
                 let path = demo.join("sample.bin");

@@ -21,6 +21,7 @@ pub(crate) enum Side {
     Changes,
     Search,
     Problems,
+    Notes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

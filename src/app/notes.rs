@@ -137,6 +137,35 @@ pub(super) struct PastedImage {
     thumbnail: Option<egui::TextureHandle>,
 }
 
+/// Copy for Jira in steps: after the text (with the first image), each press copies the next image.
+pub(super) struct JiraSteps {
+    doc: u64,
+    /// Editing the note starts over.
+    version: u64,
+    images: Vec<PathBuf>,
+    /// Index of the next image to copy.
+    next: usize,
+}
+
+impl JiraSteps {
+    /// After copying the text with the first of `images`.
+    pub(super) fn new(doc: u64, version: u64, images: Vec<PathBuf>) -> Self {
+        Self {
+            doc,
+            version,
+            images,
+            next: 1,
+        }
+    }
+}
+
+/// An image of Copy for Jira's steps being decoded for the clipboard.
+pub(super) struct JiraImage {
+    n: usize,
+    total: usize,
+    rx: Option<Receiver<Result<arboard::ImageData<'static>, String>>>,
+}
+
 /// Pasted images waiting for their file names (the "Save pasted image" dialog).
 pub(super) struct ImagePaste {
     doc: u64,
@@ -356,6 +385,12 @@ impl App {
     /// A new Markdown note in the notes folder, opened with its preview.
     pub(super) fn new_note(&mut self) {
         let folder = self.settings.notes_folder();
+        self.new_note_in(folder);
+    }
+
+    /// A new note in `folder` (in the notes folder, or one of its folders).
+    pub(super) fn new_note_in(&mut self, folder: PathBuf) {
+        self.notes_panel.mark_stale();
         let (year, month, day, hour, minute, _) = local_now();
         let stem = format!("{year:04}-{month:02}-{day:02} {hour:02}{minute:02}");
         let text = "# \n".to_owned();
@@ -534,13 +569,52 @@ impl App {
         })
     }
 
-    /// Copy the note for Jira: rich text (HTML with the images embedded) with Jira wiki markup
-    /// as the plain-text version, or only the wiki markup.
+    /// The Copy for Jira button's text: which image comes next while copying in steps.
+    pub(super) fn jira_label(&self, doc_id: u64) -> String {
+        match self.jira_next(doc_id) {
+            Some((n, total)) => format!("Copy image {n}/{total} for Jira"),
+            None => "Copy for Jira".into(),
+        }
+    }
+
+    /// Copy for Jira is part way through the images of document `doc_id`.
+    pub(super) fn jira_pending(&self, doc_id: u64) -> bool {
+        self.jira_next(doc_id).is_some()
+    }
+
+    /// The next image to copy (1-based) and the count, while copying document `doc_id` in steps.
+    fn jira_next(&self, doc_id: u64) -> Option<(usize, usize)> {
+        let steps = self.jira_steps.as_ref().filter(|steps| steps.doc == doc_id)?;
+        let current = self
+            .tabs
+            .iter()
+            .any(|t| matches!(t, Tab::File(doc) if doc.id == doc_id && doc.version == steps.version));
+        (current && steps.next < steps.images.len()).then(|| (steps.next + 1, steps.images.len()))
+    }
+
+    /// Copy the note for Jira: rich text (HTML with the first image embedded and placeholders
+    /// for the others) with Jira wiki markup as the plain-text version, or only the wiki markup.
+    /// While images remain, each further press copies the next image's pixels instead.
     pub(super) fn copy_for_jira(&mut self, markup_only: bool) {
-        let Some(doc) = self.note_tab() else {
+        let Some((id, version)) = self.note_tab().map(|doc| (doc.id, doc.version)) else {
             self.message = "Open a Markdown note to copy it for Jira".into();
             return;
         };
+        if !markup_only
+            && let Some((n, total)) = self.jira_next(id)
+            && let Some(steps) = &mut self.jira_steps
+        {
+            let path = steps.images[steps.next].clone();
+            steps.next += 1;
+            if steps.next == steps.images.len() {
+                self.jira_steps = None;
+            }
+            let rx = background(&self.ctx, move || markdown_preview::clipboard_image(&path));
+            self.jira_image = Some(JiraImage { n, total, rx: Some(rx) });
+            self.message = format!("Copying image {n} of {total}…");
+            return;
+        }
+        let Some(doc) = self.note_tab() else { return };
         let wiki = crate::jira::wiki(&doc.text);
         let images = crate::jira::local_images(&doc.text, &doc.path);
         let result = if markup_only {
@@ -549,11 +623,14 @@ impl App {
             let html = crate::jira::html(&doc.text, &doc.path);
             with_clipboard(|c| c.set_html(html, Some(wiki)))
         };
-        self.message = match (result, markup_only, images.len()) {
+        let total = images.len();
+        self.jira_steps = (result.is_ok() && !markup_only && total > 1).then_some(JiraSteps::new(id, version, images));
+        self.message = match (result, markup_only, total) {
             (Err(err), ..) => format!("Could not copy: {err}"),
             (Ok(()), false, 0) => "Copied for Jira: paste into the issue's comment or description".into(),
+            (Ok(()), false, 1) => "Copied for Jira with its image: paste into the issue's comment or description".into(),
             (Ok(()), false, n) => format!(
-                "Copied for Jira with {n} image(s). If the images don't come along, run \"Copy the note's images\" and paste them too"
+                "Copied for Jira with image 1 of {n}: paste it in Jira, then Copy for Jira again to copy image 2 and paste it over its placeholder"
             ),
             (Ok(()), true, 0) => "Copied as Jira wiki markup".into(),
             (Ok(()), true, n) => {
@@ -561,6 +638,27 @@ impl App {
                     "Copied as Jira wiki markup. Attach its {n} image(s) to the issue (\"Copy the note's images\") so !name! finds them"
                 )
             }
+        };
+    }
+
+    /// An image of Copy for Jira's steps finished decoding: put it on the clipboard.
+    pub(super) fn poll_jira_image(&mut self) {
+        let Some(job) = &mut self.jira_image else { return };
+        let Some(result) = receive(&mut job.rx) else {
+            if job.rx.is_none() {
+                self.jira_image = None;
+            }
+            return;
+        };
+        let (n, total) = (job.n, job.total);
+        self.jira_image = None;
+        self.message = match result.and_then(copy_image) {
+            Ok(()) if n < total => format!(
+                "Image {n} of {total} copied: paste it over its placeholder in Jira, then Copy for Jira again for image {}",
+                n + 1
+            ),
+            Ok(()) => format!("Image {n} of {total} copied: paste it over its placeholder in Jira. All images done"),
+            Err(err) => format!("Could not copy image {n}: {err}"),
         };
     }
 

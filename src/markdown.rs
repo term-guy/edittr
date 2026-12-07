@@ -8,6 +8,7 @@ pub(crate) struct Style {
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
+    pub strike: bool,
     pub link: Option<String>,
     /// Inside an image: the text is its alt text, kept with the image block.
     pub image: bool,
@@ -59,7 +60,11 @@ pub(crate) struct Block {
 }
 
 pub(crate) fn parse(source: &str) -> Vec<Block> {
-    let events = Parser::new_ext(source, Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS).into_offset_iter();
+    let events = Parser::new_ext(
+        source,
+        Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
+    )
+    .into_offset_iter();
     let mut parser = Blocks {
         events: events.peekable(),
         breaks: source.match_indices('\n').map(|(index, _)| index).collect(),
@@ -242,8 +247,8 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
                         | Event::SoftBreak
                         | Event::HardBreak
                         | Event::TaskListMarker(_)
-                        | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. })
-                        | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Link | TagEnd::Image)
+                        | Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                        | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image)
                 )
             {
                 break;
@@ -278,9 +283,10 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
                 *marker = Some(Marker::Task(checked));
                 return;
             }
-            Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Link { .. } | Tag::Image { .. })) => {
+            Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })) => {
                 match tag {
                     Tag::Strong => style.bold = true,
+                    Tag::Strikethrough => style.strike = true,
                     Tag::Emphasis => style.italic = true,
                     Tag::Image { dest_url, .. } => {
                         self.images.push((dest_url.into_string(), String::new()));
@@ -292,7 +298,7 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
                 styles.push(style);
                 return;
             }
-            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Link | TagEnd::Image) => {
+            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => {
                 styles.pop();
                 return;
             }
@@ -326,6 +332,13 @@ mod tests {
                 .any(|span| span.text == "nested" && span.style.bold && span.style.italic)
         );
         assert!(spans.iter().any(|span| span.text == "code" && span.style.code));
+        let struck = parse("keep ~~gone~~ and ~one~\n");
+        let Content::Text { spans: struck, .. } = &struck[0].content else {
+            panic!("expected paragraph")
+        };
+        assert!(struck.iter().any(|span| span.text == "gone" && span.style.strike));
+        assert!(struck.iter().any(|span| span.text == "one" && span.style.strike));
+        assert!(struck.iter().any(|span| span.text == "keep " && !span.style.strike));
         assert!(spans.iter().any(|span| span.style.link.as_deref() == Some("https://example.com")));
         assert!(!spans.iter().any(|span| span.text == "alt"));
         assert!(matches!(&doc[2].content, Content::Image { url, alt } if url == "image.png" && alt == "alt"));

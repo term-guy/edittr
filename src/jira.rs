@@ -281,28 +281,64 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// The note as HTML for rich-text editors (Jira, Confluence, mail): local images are
-/// embedded as data URLs so they travel with the text.
+/// The text shown in place of image `n` (1-based) of `total` in the copied note.
+pub(crate) fn placeholder(n: usize, total: usize, path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("[Image {n} of {total}: {name} – paste it here]")
+}
+
+/// The note as HTML for rich-text editors (Jira, Confluence, mail). Jira keeps only one
+/// pasted image, so the first local image is embedded (as a data URL) and the others become
+/// placeholders, to replace by pasting each image (see `local_images` for the order).
 pub(crate) fn html(markdown: &str, doc: &Path) -> String {
-    let events = Parser::new_ext(markdown, options()).map(|event| match event {
+    let images = local_images(markdown, doc);
+    let mut skip_alt = false;
+    let mut embedded_one = false;
+    let events = Parser::new_ext(markdown, options()).filter_map(|event| match event {
         Event::Start(Tag::Image {
             link_type,
             dest_url,
             title,
             id,
         }) => {
-            let embedded = local_path(doc, &dest_url)
-                .and_then(|path| Some(format!("data:{};base64,{}", mime(&path), base64(&std::fs::read(&path).ok()?))));
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url: embedded.map_or(dest_url, Into::into),
-                title,
-                id,
-            })
+            let local = local_path(doc, &dest_url);
+            let index = local.as_ref().and_then(|path| images.iter().position(|p| p == path));
+            match (local, index) {
+                (Some(path), Some(i)) if embedded_one || i > 0 => {
+                    // The alt text and the end of the image are dropped with it.
+                    skip_alt = true;
+                    let text = placeholder(i + 1, images.len(), &path);
+                    let text = text.replace('&', "&amp;").replace('<', "&lt;");
+                    Some(Event::InlineHtml(format!("<strong>{text}</strong>").into()))
+                }
+                (Some(path), _) => {
+                    embedded_one = true;
+                    let embedded = std::fs::read(&path)
+                        .ok()
+                        .map(|bytes| format!("data:{};base64,{}", mime(&path), base64(&bytes)));
+                    Some(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: embedded.map_or(dest_url, Into::into),
+                        title,
+                        id,
+                    }))
+                }
+                (None, _) => Some(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                })),
+            }
         }
+        Event::End(TagEnd::Image) if skip_alt => {
+            skip_alt = false;
+            None
+        }
+        _ if skip_alt => None,
         // Checkboxes render as disabled inputs, which editors drop: use symbols.
-        Event::TaskListMarker(done) => Event::Text(if done { "☑ " } else { "☐ " }.into()),
-        event => event,
+        Event::TaskListMarker(done) => Some(Event::Text(if done { "☑ " } else { "☐ " }.into())),
+        event => Some(event),
     });
     let mut html = String::from("<meta charset=\"utf-8\">");
     pulldown_cmark::html::push_html(&mut html, events);
@@ -343,6 +379,13 @@ mod tests {
         let md = "Text\n\n![a](images/a.png) ![web](https://example.com/b.png)\n";
         let html = html(md, &doc);
         assert!(html.contains("src=\"data:image/png;base64,YWJj\""), "{html}");
+        // Only the first local image is embedded: the others are placeholders, pasted one by one.
+        std::fs::write(dir.join("images/b.png"), b"def").unwrap();
+        let two = super::html("![a](images/a.png)\n\n![second](images/b.png) and ![a again](images/a.png)\n", &doc);
+        assert_eq!(two.matches("data:image/png").count(), 1, "{two}");
+        assert!(two.contains("[Image 1 of 2: a.png – paste it here]"), "{two}");
+        assert!(two.contains("<strong>[Image 2 of 2: b.png – paste it here]</strong>"), "{two}");
+        assert!(!two.contains("second") && !two.contains("ZGVm"), "{two}");
         assert!(html.contains("src=\"https://example.com/b.png\""));
         assert_eq!(local_images(md, &doc), vec![dir.join("images/a.png")]);
         std::fs::remove_dir_all(&dir).unwrap();

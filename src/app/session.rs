@@ -329,6 +329,7 @@ impl App {
                 Side::Changes => self.changes(ui),
                 Side::Search => self.search_panel(ui),
                 Side::Problems => self.problems_panel(ui),
+                Side::Notes => self.notes_view(ui),
             });
         if let Some(panel) = egui::PanelState::load(ui.ctx(), id) {
             self.sessions.width = panel.size().x;

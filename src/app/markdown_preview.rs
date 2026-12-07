@@ -39,7 +39,7 @@ pub(super) enum ImageAction {
 }
 
 /// The whole image, for the clipboard (the preview's copy may be scaled down).
-fn clipboard_image(path: &Path) -> Result<arboard::ImageData<'static>, String> {
+pub(super) fn clipboard_image(path: &Path) -> Result<arboard::ImageData<'static>, String> {
     let rgba = image::open(path).map_err(|err| err.to_string())?.to_rgba8();
     Ok(arboard::ImageData {
         width: rgba.width() as usize,
@@ -116,15 +116,33 @@ impl App {
             return;
         }
         self.activate_tab(i);
-        let Tab::File(doc) = &self.tabs[i] else { return };
-        self.split = None;
-        if self.preview.as_ref().is_some_and(|preview| preview.doc == doc.id) {
+        self.close_split();
+        self.preview_wanted = true;
+        self.follow_markdown_tab();
+    }
+
+    /// While the preview is on, show the active Markdown file; hide it for other tabs.
+    pub(super) fn follow_markdown_tab(&mut self) {
+        if !self.preview_wanted {
             return;
         }
-        self.preview = Some(Preview {
-            doc: doc.id,
-            ..Default::default()
-        });
+        let markdown = match self.tabs.get(self.active) {
+            Some(Tab::File(doc)) if matches!(doc.ext().as_str(), "md" | "markdown") => Some(doc.id),
+            _ => None,
+        };
+        match markdown {
+            Some(id) if self.preview.as_ref().is_some_and(|preview| preview.doc == id) => {}
+            Some(id) => {
+                // Keep the decoded images: notes often share them.
+                let images = self.preview.take().map(|old| old.images).unwrap_or_default();
+                self.preview = Some(Preview {
+                    doc: id,
+                    images,
+                    ..Default::default()
+                });
+            }
+            None => self.preview = None,
+        }
     }
 
     /// Returns whether the right pane was reserved for a preview.
@@ -138,6 +156,9 @@ impl App {
     }
 
     fn markdown_pane_ui(&mut self, ui: &mut egui::Ui, command: &mut Option<Command>) -> bool {
+        self.follow_markdown_tab();
+        let jira_label = self.preview_doc().map(|id| self.jira_label(id)).unwrap_or_default();
+        let jira_pending = self.preview_doc().is_some_and(|id| self.jira_pending(id));
         let Some(preview) = self.preview.as_mut() else { return false };
         let Some((index, doc)) = self.tabs.iter_mut().enumerate().find_map(|(i, t)| match t {
             Tab::File(doc) if doc.id == preview.doc => Some((i, doc)),
@@ -164,14 +185,22 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = icon_button(ui, ic::X).on_hover_text("Close preview").clicked();
                         if ui
-                            .button(format!("{} Copy for Jira", ic::FILES))
+                            .button(format!("{} {jira_label}", ic::FILES))
                             .on_hover_text(
-                                "Copy the note as rich text with its images (paste into Jira's editor), \
-                                 with Jira wiki markup as the plain-text version",
+                                "Copies the note as rich text with its first image (Jira keeps one pasted image) and placeholders \
+                 for the others; press again to copy each next image and paste it over its placeholder. \
+                 The plain-text version is Jira wiki markup.",
                             )
                             .clicked()
                         {
                             *command = Some(Command::CopyForJira);
+                        }
+                        if jira_pending
+                            && icon_button(ui, ic::ARROW_U_UP_LEFT)
+                                .on_hover_text("Start over: the next Copy for Jira copies the text and the first image again")
+                                .clicked()
+                        {
+                            *command = Some(Command::CopyForJiraReset);
                         }
                     });
                 });
@@ -209,6 +238,7 @@ impl App {
         }
         if close {
             self.preview = None;
+            self.preview_wanted = false;
         }
         true
     }
@@ -448,10 +478,10 @@ fn image_ui(ui: &mut egui::Ui, doc: &Path, url: &str, alt: &str, images: &mut Im
             let size = size * (ui.available_width() / size.x).min(1.0);
             let response = ui
                 .add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click()))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{label}\nClick to open, right-click to copy"));
+                .on_hover_cursor(egui::CursorIcon::Copy)
+                .on_hover_text(format!("{label}\nClick to copy the image, right-click for more"));
             if response.clicked() {
-                images.action = Some((ImageAction::Open, file.clone()));
+                images.action = Some((ImageAction::Copy, file.clone()));
             }
             response.context_menu(|ui| {
                 for (action, label, hint) in [
@@ -508,6 +538,9 @@ fn text_ui(ui: &mut egui::Ui, path: &Path, spans: &[Span], size: f32, strong: bo
         };
         if bold {
             format.coords.push(b"wght", 700.0);
+        }
+        if span.style.strike {
+            format.strikethrough = egui::Stroke::new(1.0, format.color);
         }
         if let Some(link) = &span.style.link {
             format.color = visuals.hyperlink_color;
@@ -607,6 +640,10 @@ mod tests {
                 },
             ]
         };
+        frame(vec![], &mut images, &mut rect);
+        // A click copies the image.
+        frame(click(rect.center(), egui::PointerButton::Primary), &mut images, &mut rect);
+        assert_eq!(images.action.take(), Some((ImageAction::Copy, file.clone())));
         frame(vec![], &mut images, &mut rect);
         frame(click(rect.center(), egui::PointerButton::Secondary), &mut images, &mut rect);
         let texts = frame(vec![], &mut images, &mut rect);

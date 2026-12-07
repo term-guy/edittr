@@ -20,6 +20,7 @@ mod md_toolbar;
 mod navigation;
 mod new_file;
 mod notes;
+mod notes_panel;
 mod outline;
 mod problems;
 mod rename_file;
@@ -634,10 +635,17 @@ pub struct App {
     /// The split editor's own find bar.
     split_find: find::Find,
     preview: Option<markdown_preview::Preview>,
+    /// The preview is on: it follows the active Markdown file, hides for other tabs and
+    /// comes back for the next Markdown file (until closed).
+    preview_wanted: bool,
     /// The file manager showing a file (`reveal.rs`): an error message if it failed.
     reveal_rx: Option<Receiver<Result<(), String>>>,
     /// Pasted images waiting for their names (notes.rs).
     image_paste: Option<notes::ImagePaste>,
+    /// Copy for Jira in steps: the images still to copy one by one, and the one being decoded.
+    jira_steps: Option<notes::JiraSteps>,
+    notes_panel: notes_panel::NotesPanel,
+    jira_image: Option<notes::JiraImage>,
     /// Toolbar "Insert image…" for this document: the file dialog runs where the window is known.
     insert_image_request: Option<u64>,
     md_table: md_toolbar::TableSize,
@@ -783,8 +791,12 @@ impl App {
             split_focused: false,
             split_find: Default::default(),
             preview: None,
+            preview_wanted: false,
             reveal_rx: None,
             image_paste: None,
+            jira_steps: None,
+            notes_panel: Default::default(),
+            jira_image: None,
             insert_image_request: None,
             md_table: Default::default(),
             assist: Default::default(),
@@ -858,6 +870,7 @@ impl App {
         self.reopen_jobs.clear();
         self.diff_rx = None;
         self.preview = None;
+        self.preview_wanted = false;
         self.split = None;
         self.compare_path = None;
         self.ignored_off.clear();
@@ -1244,6 +1257,7 @@ impl App {
             self.save_settings(ctx);
         }
         self.poll_open_files();
+        self.poll_jira_image();
         if let Some(Err(err)) = receive(&mut self.reveal_rx) {
             self.message = err;
         }
@@ -1455,6 +1469,10 @@ impl App {
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
         let gained_focus = self.was_focused.replace(focused) == Some(false) && focused;
+        if gained_focus {
+            // Notes may have changed in other apps.
+            self.notes_panel.mark_stale();
+        }
         if self.root.is_some() && focused {
             let interval = if self.watcher.is_some() { SAFETY_POLL } else { FALLBACK_POLL };
             if gained_focus || self.last_poll.elapsed() >= interval {
@@ -1622,6 +1640,7 @@ impl App {
             doc.drop_view();
         }
         self.preview = None;
+        self.preview_wanted = false;
         self.split = Some(i);
     }
 
@@ -2515,6 +2534,7 @@ impl App {
                 (Side::Search, ic::MAGNIFYING_GLASS, "Search in files (Ctrl/Cmd+Shift+F)".to_string()),
                 (Side::Changes, ic::GIT_BRANCH, changes_tip),
                 (Side::Problems, ic::WARNING, "Problems".to_string()),
+                (Side::Notes, ic::PENCIL_SIMPLE, "Notes".to_string()),
             ] {
                 let on = self.side_open && self.side == side;
                 if side == Side::Search && !on {
@@ -3368,6 +3388,10 @@ impl App {
         let mut stash_definition = None;
         let mut large_definition = None;
         let mut toolbar_action = None;
+        let (jira_label, jira_pending) = match self.tabs.get(active) {
+            Some(Tab::File(doc)) => (self.jira_label(doc.id), self.jira_pending(doc.id)),
+            _ => (String::new(), false),
+        };
         // Diagnostics of the active file, for squiggles (collected before borrowing the tab).
         let diags = self.squiggles_for(active, ui.visuals());
         // The completion popup takes its keys before the editor sees them.
@@ -3410,7 +3434,7 @@ impl App {
                     // While the split has focus, its own find bar takes F3 / Enter / Esc.
                     if notes::is_markdown(doc) && !doc.read_only {
                         let preview_open = self.preview.as_ref().is_some_and(|p| p.doc == doc.id);
-                        toolbar_action = md_toolbar::toolbar(ui, &mut self.md_table, preview_open);
+                        toolbar_action = md_toolbar::toolbar(ui, &mut self.md_table, preview_open, &jira_label, jira_pending);
                     }
                     self.find.bar(ui, doc, dialog_open || (self.split.is_some() && self.split_focused));
                     disk_action = disk_changed_bar(ui, doc);
@@ -3752,6 +3776,7 @@ impl App {
         self.goto_line_dialog(ctx);
         self.new_entry_dialog(ctx);
         self.image_paste_dialog(ctx);
+        self.notes_dialog(ctx);
         self.lsp_edit_ui(ctx);
         self.graph_dialog(ctx);
         self.stash_dialog(ctx);
