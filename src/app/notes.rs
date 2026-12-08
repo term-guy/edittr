@@ -167,6 +167,24 @@ pub(super) struct JiraImage {
 }
 
 /// Pasted images waiting for their file names (the "Save pasted image" dialog).
+/// The new note's title, asked for before it is created.
+pub(super) struct NoteTitle {
+    folder: PathBuf,
+    title: String,
+    /// The dated title used when none is typed.
+    default: String,
+    focused: bool,
+}
+
+/// A file name for a note titled `title`: characters that file systems refuse become `-`.
+fn note_file_name(title: &str) -> String {
+    let name: String = title
+        .chars()
+        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c })
+        .collect();
+    name.trim().trim_matches('.').trim().chars().take(120).collect()
+}
+
 pub(super) struct ImagePaste {
     doc: u64,
     dir: PathBuf,
@@ -390,10 +408,71 @@ impl App {
 
     /// A new note in `folder` (in the notes folder, or one of its folders).
     pub(super) fn new_note_in(&mut self, folder: PathBuf) {
-        self.notes_panel.mark_stale();
         let (year, month, day, hour, minute, _) = local_now();
-        let stem = format!("{year:04}-{month:02}-{day:02} {hour:02}{minute:02}");
-        let text = "# \n".to_owned();
+        let default = format!("{year:04}-{month:02}-{day:02} {hour:02}{minute:02}");
+        self.note_title = Some(NoteTitle {
+            folder,
+            title: default.clone(),
+            default,
+            focused: false,
+        });
+    }
+
+    /// Asks for the new note's title (the dated default is selected, so typing replaces it).
+    pub(super) fn note_title_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &mut self.note_title else { return };
+        let mut done = None;
+        egui::Modal::new(egui::Id::unique("note_title")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("New note");
+            let folder = format!("In {}", dialog.folder.display());
+            ui.add(egui::Label::new(RichText::new(&folder).weak()).truncate())
+                .on_hover_text(&folder);
+            ui.add_space(6.0);
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut dialog.title)
+                    .hint_text(dialog.default.as_str())
+                    .desired_width(f32::INFINITY),
+            );
+            if !std::mem::replace(&mut dialog.focused, true) {
+                response.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                    let all =
+                        egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(dialog.title.chars().count()));
+                    state.cursor.set_char_range(Some(all));
+                    state.store(ui.ctx(), response.id);
+                }
+            }
+            ui.weak("Type a title, or keep the date for an untitled note.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                if let Some(dialog) = self.note_title.take() {
+                    self.create_note(dialog.folder, dialog.title.trim(), &dialog.default);
+                }
+            }
+            Some(false) => self.note_title = None,
+            None => {}
+        }
+    }
+
+    /// A new note in `folder`: named after `title` with a `# title` heading, or (empty or the
+    /// dated default) named by date with an empty heading to fill in.
+    pub(super) fn create_note(&mut self, folder: PathBuf, title: &str, default: &str) {
+        self.notes_panel.mark_stale();
+        let titled = !title.is_empty() && title != default;
+        let stem = if titled { note_file_name(title) } else { String::new() };
+        let stem = if stem.is_empty() { default.to_owned() } else { stem };
+        let text = if titled { format!("# {title}\n\n") } else { "# \n".to_owned() };
         let path = match reserve(&folder, &stem, "md").and_then(|path| std::fs::write(&path, &text).map(|()| path)) {
             Ok(path) => workspace::plain_path(&path),
             Err(err) => {
@@ -401,10 +480,11 @@ impl App {
                 return;
             }
         };
+        let caret = if titled { text.chars().count() } else { 2 };
         self.add_file_tab(&path, text, false, Encoding::default());
         if let Some(Tab::File(doc)) = self.tabs.last_mut() {
-            // The caret after "# ", ready for the title.
-            doc.goto = Some((2, 2));
+            // The caret after "# ", ready for the title, or below the given title.
+            doc.goto = Some((caret, caret));
         }
         self.active = self.tabs.len() - 1;
         self.open_markdown_preview(self.active);

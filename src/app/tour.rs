@@ -56,6 +56,7 @@ const STEPS: &[&str] = &[
     "markdown-preview",
     "paste-image-name",
     "notes-view",
+    "new-note-title",
     "hex-view",
     "hex-comparison",
 ];
@@ -495,7 +496,9 @@ impl Tour {
                 app.side = Side::Notes;
                 app.side_open = true;
             }
+            "new-note-title" => app.new_note_in(demo.join("tour-notes").join("work")),
             "hex-view" | "hex-comparison" => {
+                app.note_title = None;
                 app.side = Side::Explorer;
                 app.preview = None;
                 app.side_open = false;

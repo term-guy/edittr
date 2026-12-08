@@ -287,6 +287,61 @@ mod tests {
     }
 
     #[test]
+    fn new_note_asks_for_a_title() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let dir = std::env::temp_dir().join(format!("edittr-note-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.note_title_dialog(ui.ctx()),
+            );
+            output.textures_delta.clear();
+        };
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // A typed title replaces the selected default: the file and heading use it.
+        app.new_note_in(dir.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::Text("Sprint: plan?".into())]);
+        frame(&mut app, vec![enter.clone()]);
+        assert!(app.note_title.is_none(), "Enter creates the note");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Sprint- plan-.md")).unwrap(),
+            "# Sprint: plan?\n\n"
+        );
+        let Some(Tab::File(doc)) = app.tabs.get(app.active) else {
+            panic!("the note is open")
+        };
+        assert_eq!(doc.goto, Some((17, 17)), "the caret below the heading");
+        // Keeping the dated default: named by date, with an empty heading to fill in.
+        app.new_note_in(dir.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![enter]);
+        let dated: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("20"))
+            .collect();
+        assert_eq!(dated.len(), 1, "{dated:?}");
+        assert_eq!(std::fs::read_to_string(dir.join(&dated[0])).unwrap(), "# \n");
+        drop(app);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn preview_follows_the_active_markdown_tab() {
         let ctx = egui::Context::default();
         let (mut app, worker) = test_app(&ctx);

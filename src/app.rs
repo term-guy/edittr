@@ -642,6 +642,8 @@ pub struct App {
     reveal_rx: Option<Receiver<Result<(), String>>>,
     /// Pasted images waiting for their names (notes.rs).
     image_paste: Option<notes::ImagePaste>,
+    note_title: Option<notes::NoteTitle>,
+    alt_code: crate::alt_code::AltCode,
     /// Copy for Jira in steps: the images still to copy one by one, and the one being decoded.
     jira_steps: Option<notes::JiraSteps>,
     notes_panel: notes_panel::NotesPanel,
@@ -794,6 +796,8 @@ impl App {
             preview_wanted: false,
             reveal_rx: None,
             image_paste: None,
+            note_title: None,
+            alt_code: Default::default(),
             jira_steps: None,
             notes_panel: Default::default(),
             jira_image: None,
@@ -3430,6 +3434,7 @@ impl App {
                         || self.c_flags.is_open()
                         || self.goto_line.is_some()
                         || self.image_paste.is_some()
+                        || self.note_title.is_some()
                         || rename_open;
                     // While the split has focus, its own find bar takes F3 / Enter / Esc.
                     if notes::is_markdown(doc) && !doc.read_only {
@@ -3776,6 +3781,7 @@ impl App {
         self.goto_line_dialog(ctx);
         self.new_entry_dialog(ctx);
         self.image_paste_dialog(ctx);
+        self.note_title_dialog(ctx);
         self.notes_dialog(ctx);
         self.lsp_edit_ui(ctx);
         self.graph_dialog(ctx);
@@ -4153,11 +4159,12 @@ impl eframe::App for App {
         self.record_session(true);
     }
 
-    #[cfg(feature = "tour")]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(feature = "tour")]
         if let Some(t) = &mut self.tour {
             t.raw_input_hook(raw);
         }
+        self.alt_code.filter(raw);
     }
 }
 
