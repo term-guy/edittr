@@ -453,7 +453,7 @@ impl Tour {
                 let text = String::from(concat!(
                     "# Markdown Preview\n\n",
                     "**Bold**, *italic*, ~~struck~~ and `inline code` with a [link](https://example.com).\n\n",
-                    "- [x] Write the draft\n- [ ] Review the changes\n\n",
+                    "- [x] Write the draft\n- [ ] Review the changes\n\n- Bullet item\n  - Nested item\n- Another item\n\n1. First\n2. Second\n\n",
                     "> This preview follows the editor as you scroll.\n\n",
                     "```rust\nfn main() {\n    println!(\"Hello!\");\n}\n```\n\n",
                     "| Section | Status |\n| :--- | :---: |\n| Draft | Ready |\n\n---\n\n",

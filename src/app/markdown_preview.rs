@@ -385,13 +385,35 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images) 
     ui.horizontal_top(|ui| {
         ui.add_space(indent);
         if let Some(marker) = &block.marker {
-            let text = match marker {
-                Marker::Bullet => ic::MINUS.to_owned(),
-                Marker::Number(n) => format!("{n}."),
-                Marker::Task(true) => ic::CHECK_SQUARE.to_owned(),
-                Marker::Task(false) => ic::SQUARE.to_owned(),
-            };
-            ui.label(text);
+            // Level with the item's first line: the same top space, centered on its row.
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                let text = match marker {
+                    Marker::Bullet => {
+                        let row = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(14.0)));
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, row), egui::Sense::hover());
+                        let (center, color) = (rect.center(), ui.visuals().text_color());
+                        // Nested lists: •, ◦, ▪.
+                        match block.indent {
+                            0 | 1 => {
+                                ui.painter().circle_filled(center, 2.5, color);
+                            }
+                            2 => {
+                                ui.painter().circle_stroke(center, 2.5, egui::Stroke::new(1.0, color));
+                            }
+                            _ => {
+                                ui.painter()
+                                    .rect_filled(egui::Rect::from_center_size(center, egui::vec2(4.5, 4.5)), 0.0, color);
+                            }
+                        }
+                        return;
+                    }
+                    Marker::Number(n) => format!("{n}."),
+                    Marker::Task(true) => ic::CHECK_SQUARE.to_owned(),
+                    Marker::Task(false) => ic::SQUARE.to_owned(),
+                };
+                ui.label(RichText::new(text).size(14.0));
+            });
             ui.add_space(3.0);
         }
         ui.vertical(|ui| {
