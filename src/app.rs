@@ -2675,6 +2675,13 @@ impl App {
                         }
                     }
                 });
+                let new_window = commands::entry(Command::NewWindow);
+                if activity_button(ui, ic::APP_WINDOW, false)
+                    .on_hover_text(format!("New window ({})", new_window.shortcut_text(ui.ctx())))
+                    .clicked()
+                {
+                    self.run_command(Command::NewWindow);
+                }
                 self.settings_button(ui);
             });
         });
