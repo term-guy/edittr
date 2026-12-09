@@ -26,6 +26,7 @@ enum Opened {
     Text(DiskText),
     Large(u64),
     Hex(crate::hex::Source),
+    Image,
 }
 
 pub(super) struct OpenJob {
@@ -132,6 +133,7 @@ impl App {
             Tab::File(d) => d.path == path,
             Tab::Large(v) => v.path == path,
             Tab::Hex(v) => v.is_file(&path),
+            Tab::Image(v) => v.is_file(&path),
             _ => false,
         }) {
             // The split had the focus: show the file there (in its own view if the main editor
@@ -167,7 +169,9 @@ impl App {
                 let source = crate::hex::Source::open(&requested)?;
                 let size = source.size;
                 let sample = source.read(0..8000)?;
-                if size >= crate::large::THRESHOLD {
+                if super::image_view::is_image(&requested, &sample) {
+                    Ok(Opened::Image)
+                } else if size >= crate::large::THRESHOLD {
                     // The large-file viewer indexes UTF-8 by byte. Keep its existing binary check.
                     if crate::hex::is_binary(&sample) || Encoding::detect_bom(&sample).is_some_and(Encoding::is_utf16) {
                         Ok(Opened::Hex(source))
@@ -280,6 +284,10 @@ impl App {
                 Some(Ok(Opened::Large(size))) => {
                     let viewer = crate::large::Viewer::open(&path, size, &self.ctx);
                     self.tabs.push(Tab::Large(Box::new(viewer)));
+                }
+                Some(Ok(Opened::Image)) => {
+                    self.tabs
+                        .push(Tab::Image(Box::new(super::image_view::Viewer::open(path, &self.ctx))));
                 }
                 Some(Ok(Opened::Hex(source))) => {
                     self.tabs.push(Tab::Hex(Box::new(super::hex_view::Viewer::file(path, source))));

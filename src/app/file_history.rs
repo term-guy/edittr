@@ -28,6 +28,7 @@ impl Tab {
             Tab::Diff(diff) => Some(&diff.path),
             Tab::FileHistory(history) => Some(&history.path),
             Tab::Hex(view) => Some(&view.path),
+            Tab::Image(view) => Some(&view.path),
             Tab::Graph | Tab::Stash(_) | Tab::Settings => None,
         }
     }
@@ -216,8 +217,8 @@ impl History {
             let title = format!("{} ({})", dir_name(&path), entry.short_hash);
             if !directory && hex_view::binary_patch(&patch) {
                 let pair = vcs.path_history_binary_sides(&repo, &relative, &entry)?;
-                let viewer = hex_view::Viewer::comparison(path, title, pair, ("Before".into(), entry.short_hash.clone()), &worker_ctx);
-                return Ok(Tab::Hex(Box::new(viewer)));
+                let labels = ("Before".into(), entry.short_hash.clone());
+                return Ok(super::image_view::comparison_tab(path, title, pair, labels, &worker_ctx));
             }
             let mut diff = DiffTab::new(title, path, &patch, DiffSource::Commit, ignore_eol, false);
             if diff.live.is_none() {

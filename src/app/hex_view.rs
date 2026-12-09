@@ -576,8 +576,11 @@ pub(super) fn vcs_comparison(
         (Vcs::Git, false) => ("Index", "Working tree"),
         (Vcs::Svn, _) => ("BASE", "Working copy"),
     };
-    let hex = Viewer::comparison(path, title, pair, (left.into(), right.into()), ctx);
-    Ok((Tab::Hex(Box::new(hex)), false))
+    // Images are compared as pictures.
+    Ok((
+        super::image_view::comparison_tab(path, title, pair, (left.into(), right.into()), ctx),
+        false,
+    ))
 }
 
 pub(super) type DecodedFirmware = Result<(PathBuf, Source, crate::firmware::Map), String>;

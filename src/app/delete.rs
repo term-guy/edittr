@@ -163,6 +163,7 @@ impl App {
             || self.confirm.is_some()
             || self.quick_open.is_some()
             || self.open_folder.is_some()
+            || self.open_folder_choice.is_some()
             || egui::Popup::is_any_open(ctx)
             || ctx.memory(|m| m.top_modal_layer().is_some() || !m.focused().map_or(selection.last_clicked, |focused| focused == row));
         (!busy).then(|| (selection.path.clone(), selection.folder))
@@ -211,6 +212,7 @@ impl App {
             Some(Tab::File(doc)) => &doc.path,
             Some(Tab::Large(view)) => &view.path,
             Some(Tab::Hex(view)) if !view.comparing() => &view.path,
+            Some(Tab::Image(view)) if !view.comparing() => &view.path,
             _ => {
                 self.message = "Open a file to delete it".into();
                 return;

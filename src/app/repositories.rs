@@ -248,8 +248,13 @@ impl App {
                             None if is_active => format!("{} ({}) — active", repo.root.display(), repo.vcs.name()),
                             None => format!("{} ({})\nClick to show its changes", repo.root.display(), repo.vcs.name()),
                         };
+                        // Shortened to the panel width, leaving room for the change count on the right.
+                        let width = (ui.available_width() - 40.0).max(20.0);
                         let response = ui
-                            .add_enabled_ui(!busy || is_active, |ui| ui.selectable_label(is_active, text))
+                            .add_enabled_ui(!busy || is_active, |ui| {
+                                ui.set_max_width(width);
+                                ui.add(egui::Button::selectable(is_active, text).truncate())
+                            })
                             .inner;
                         if response.on_hover_text(tip).clicked() && !is_active {
                             picked = Some((repo.root.clone(), repo.vcs));
@@ -288,6 +293,62 @@ mod tests {
             changes: 0,
             error: None,
         }
+    }
+
+    #[test]
+    fn long_subversion_branches_keep_the_panel_narrow() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = crate::settings::SettingsWriter::start();
+        let startup = crate::session::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let branch = "branches/feature/JIRA-12345-a-really-long-subversion-branch-name-that-goes-on-and-on".to_owned();
+        let root = std::env::temp_dir().join("edittr-svn-wc");
+        app.root = Some(root.clone());
+        app.repo = Some(root.clone());
+        app.vcs = Some(Vcs::Svn);
+        app.status.branch = branch.clone();
+        app.repos.list = vec![
+            Summary {
+                root: root.clone(),
+                vcs: Vcs::Svn,
+                branch: branch.clone(),
+                changes: 3,
+                error: None,
+            },
+            Summary {
+                root: root.join("sub"),
+                vcs: Vcs::Svn,
+                branch,
+                changes: 0,
+                error: None,
+            },
+        ];
+        let mut width = 0.0;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.allocate_ui(egui::vec2(200.0, 600.0), |ui| {
+                        ui.set_max_width(200.0);
+                        app.changes(ui);
+                        width = ui.min_rect().width();
+                    });
+                },
+            );
+            output.textures_delta.clear();
+        }
+        assert!(width <= 201.0, "the panel grew to {width} for a long branch");
+        drop(app);
+        worker.join().unwrap();
     }
 
     #[test]

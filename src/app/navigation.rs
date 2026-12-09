@@ -460,7 +460,7 @@ impl App {
     }
 
     fn start_picker(&mut self, cmd: Command) {
-        if self.confirm.is_some() || self.install_prompt.is_some() || self.open_folder.is_some() {
+        if self.confirm.is_some() || self.install_prompt.is_some() || self.open_folder.is_some() || self.open_folder_choice.is_some() {
             return;
         }
         let mut picker = match cmd {

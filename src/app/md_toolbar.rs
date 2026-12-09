@@ -287,6 +287,61 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_asks_this_window_or_a_new_one() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let base = std::env::temp_dir().join(format!("edittr-open-choice-{}", std::process::id()));
+        let (one, two) = (base.join("one"), base.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let (one, two) = (workspace::canonical(&one).unwrap(), workspace::canonical(&two).unwrap());
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut chosen = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| chosen = app.open_folder_choice_ui(ui.ctx()),
+            );
+            output.textures_delta.clear();
+            chosen
+        };
+        // An empty window just opens it (the root is set by hand below: opening a workspace
+        // for real would write the session and recent folders).
+        assert_eq!(app.folder_target(&one), FolderTarget::Here);
+        app.root = Some(one.clone());
+        assert_eq!(app.folder_target(&one), FolderTarget::Here, "the open folder: nothing to ask");
+        assert_eq!(app.folder_target(&two), FolderTarget::Ask);
+        app.open_folder_in_new_window = true;
+        assert_eq!(
+            app.folder_target(&two),
+            FolderTarget::NewWindow,
+            "Open Folder in New Window doesn't ask"
+        );
+        app.open_folder_in_new_window = false;
+        // Esc cancels, Enter opens it in this window.
+        app.open_folder_choice = Some(two.clone());
+        assert_eq!(frame(&mut app, vec![]), None);
+        assert_eq!(frame(&mut app, vec![key(Key::Escape)]), None);
+        assert!(app.open_folder_choice.is_none());
+        app.open_folder_choice = Some(two.clone());
+        frame(&mut app, vec![]);
+        assert_eq!(frame(&mut app, vec![key(Key::Enter)]), Some((two.clone(), false)));
+        assert!(app.open_folder_choice.is_none());
+        drop(app);
+        worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn new_note_asks_for_a_title() {
         let ctx = egui::Context::default();
         let (mut app, worker) = test_app(&ctx);

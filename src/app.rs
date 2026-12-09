@@ -14,6 +14,7 @@ mod goto_line;
 mod graph_menu;
 mod gutter;
 mod hex_view;
+mod image_view;
 mod lsp_edit;
 mod markdown_preview;
 mod md_toolbar;
@@ -324,6 +325,8 @@ enum Tab {
     Diff(Box<DiffTab>),
     FileHistory(Box<file_history::History>),
     Hex(Box<hex_view::Viewer>),
+    /// A PNG, JPEG, GIF, WebP or BMP file, shown as a picture.
+    Image(Box<image_view::Viewer>),
     Graph,
     Stash(Box<stash::StashView>),
     Settings,
@@ -668,6 +671,8 @@ pub struct App {
     /// The user chose to quit without saving: let the next close request through.
     quit_confirmed: bool,
     open_folder: Option<String>,
+    /// A folder chosen with Open Folder while another is open: ask where to open it.
+    open_folder_choice: Option<PathBuf>,
     search: SearchState,
     find: find::Find,
     search_replace: search_replace::SearchReplace,
@@ -814,6 +819,7 @@ impl App {
             save_as_request: None,
             quit_confirmed: false,
             open_folder: None,
+            open_folder_choice: None,
             search: SearchState::default(),
             lsp: problems::LanguageServers::default(),
             problems: problems::Problems::default(),
@@ -969,6 +975,7 @@ impl App {
             || self.deletion.is_some()
             || self.install_prompt.is_some()
             || self.open_folder.is_some()
+            || self.open_folder_choice.is_some()
             || self.search_replace.confirming()
             || self.c_flags.is_open()
         {
@@ -986,8 +993,7 @@ impl App {
 
         if let Some(path) = path {
             match workspace::canonical(&path) {
-                Ok(path) if self.open_folder_in_new_window => self.new_window(Some(&path)),
-                Ok(path) => self.set_root(path),
+                Ok(path) => self.open_picked_folder(path),
                 Err(err) => self.message = format!("Could not open {}: {err}", path.display()),
             }
         }
@@ -996,6 +1002,72 @@ impl App {
         if failed {
             self.open_folder = Some(self.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default());
         }
+    }
+
+    /// Open the folder chosen with Open Folder: in a new window if asked for, here if this
+    /// window has no folder (or this one), else ask which.
+    fn open_picked_folder(&mut self, path: PathBuf) {
+        match self.folder_target(&path) {
+            FolderTarget::NewWindow => self.new_window(Some(&path)),
+            FolderTarget::Ask => self.open_folder_choice = Some(path),
+            FolderTarget::Here => self.set_root(path),
+        }
+    }
+
+    fn folder_target(&self, path: &Path) -> FolderTarget {
+        if self.open_folder_in_new_window {
+            FolderTarget::NewWindow
+        } else if self.root.as_deref().is_some_and(|root| root != path) {
+            FolderTarget::Ask
+        } else {
+            FolderTarget::Here
+        }
+    }
+
+    fn open_folder_choice_dialog(&mut self, ctx: &egui::Context) {
+        if let Some((path, new_window)) = self.open_folder_choice_ui(ctx) {
+            if new_window {
+                self.new_window(Some(&path));
+            } else {
+                self.set_root(path);
+            }
+        }
+    }
+
+    /// The folder and whether it goes in a new window, once chosen (Cancel: closes, None).
+    fn open_folder_choice_ui(&mut self, ctx: &egui::Context) -> Option<(PathBuf, bool)> {
+        let path = self.open_folder_choice.as_ref()?;
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("open_folder_choice")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading(format!("Open {}", dir_name(path)));
+            let full = path.display().to_string();
+            ui.add(egui::Label::new(RichText::new(&full).weak()).truncate())
+                .on_hover_text(&full);
+            if let Some(root) = &self.root {
+                ui.label(format!("This window has {} open.", dir_name(root)));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!("{} This window", ic::APP_WINDOW))
+                    .on_hover_text("Enter")
+                    .clicked()
+                    || ui.input(|i| i.key_pressed(Key::Enter))
+                {
+                    choice = Some(Some(false));
+                }
+                if ui.button(format!("{} New window", ic::ARROW_SQUARE_OUT)).clicked() {
+                    choice = Some(Some(true));
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(None);
+                }
+            });
+        });
+        let new_window = choice?;
+        let path = self.open_folder_choice.take()?;
+        new_window.map(|new_window| (path, new_window))
     }
 
     /// Path shown relative to the project when possible.
@@ -1498,6 +1570,14 @@ impl App {
             // A commit, checkout or revert changes the committed text the markers diff against.
             self.reset_markers();
         }
+        for tab in &mut self.tabs {
+            // Only a stat on a worker; decoded again if the size or modification time changed.
+            if let Tab::Image(viewer) = tab
+                && (changes.rescan || changes.affects(&viewer.path))
+            {
+                viewer.reload(ctx);
+            }
+        }
         if changes.rescan || changes.rediscover || changes.vcs || !changes.paths.is_empty() {
             self.pending_changes.merge(changes);
             self.refresh_pending = true;
@@ -1517,6 +1597,7 @@ impl App {
             Some(Tab::File(doc)) if !doc.untitled => &doc.path,
             Some(Tab::Large(viewer)) => &viewer.path,
             Some(Tab::Hex(viewer)) if !viewer.comparing() => &viewer.path,
+            Some(Tab::Image(viewer)) if !viewer.comparing() => &viewer.path,
             _ => return,
         };
         self.sessions.record_recent_file(root, path);
@@ -1690,6 +1771,10 @@ impl App {
     }
 
     fn show_tab(&mut self, tab: Tab) {
+        // Hex and picture comparisons share one tab.
+        fn binary_comparison(tab: &Tab) -> bool {
+            matches!(tab, Tab::Hex(v) if v.comparing()) || matches!(tab, Tab::Image(v) if v.comparing())
+        }
         self.unfocus_pending_opens();
         // Reuse the existing diff / graph tab rather than piling up new ones.
         let same_kind = |t: &Tab| {
@@ -1700,7 +1785,7 @@ impl App {
                     | (Tab::Stash(_), Tab::Stash(_))
                     | (Tab::Settings, Tab::Settings)
                     | (Tab::FileHistory(_), Tab::FileHistory(_))
-            ) || matches!((t, &tab), (Tab::Hex(a), Tab::Hex(b)) if a.comparing() && b.comparing())
+            ) || (binary_comparison(t) && binary_comparison(&tab))
         };
         if let Some(i) = self.tabs.iter().position(same_kind) {
             self.tabs[i] = tab;
@@ -2987,6 +3072,7 @@ impl App {
                     egui::ComboBox::from_id_salt("branch")
                         .selected_text(format!("{} {current}", ic::GIT_BRANCH))
                         .width(140.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for b in self.branches.clone() {
                                 if ui.selectable_label(b == current, &b).clicked() && b != current {
@@ -2997,7 +3083,9 @@ impl App {
                 });
                 ui.weak(&self.status.ahead_behind);
             } else {
-                ui.label(format!("{} {}", ic::GIT_BRANCH, self.status.branch));
+                // Long Subversion branch paths are shortened: the panel stays resizable.
+                let branch = format!("{} {}", ic::GIT_BRANCH, self.status.branch);
+                ui.add(egui::Label::new(&branch).truncate()).on_hover_text(&self.status.branch);
             }
         });
         ui.horizontal(|ui| {
@@ -3176,6 +3264,7 @@ impl App {
                         Tab::Large(v) => format!("{} (read-only)", file_name(&v.path.to_string_lossy())),
                         Tab::FileHistory(history) => format!("{} {}", ic::TREE_STRUCTURE, history.title),
                         Tab::Hex(v) => v.title.clone(),
+                        Tab::Image(v) => v.title.clone(),
                         Tab::Graph => format!("{} {}", ic::TREE_STRUCTURE, self.vcs.unwrap_or(Vcs::Git).history_title()),
                         Tab::Stash(view) => format!("{} {} diff", ic::GIT_DIFF, view.entry.selector),
                         Tab::Settings => format!("{} Settings", ic::GEAR),
@@ -3195,6 +3284,7 @@ impl App {
                         Tab::Large(v) => Some(v.path.clone()),
                         Tab::FileHistory(history) => Some(history.path.clone()),
                         Tab::Hex(v) => Some(v.path.clone()),
+                        Tab::Image(v) => Some(v.path.clone()),
                         Tab::Graph | Tab::Stash(_) | Tab::Settings => None,
                     };
                     let r = match &file_path {
@@ -3220,7 +3310,7 @@ impl App {
                                 item(ui, "Format document (Shift+Alt+F)", true, TabMenu::Format(i));
                             }
                             item(ui, "File History", true, TabMenu::History(p.clone()));
-                            if matches!(tab, Tab::File(_) | Tab::Large(_) | Tab::Hex(_)) {
+                            if matches!(tab, Tab::File(_) | Tab::Large(_) | Tab::Hex(_) | Tab::Image(_)) {
                                 item(ui, "Select for Comparison", true, TabMenu::SelectForCompare(p.clone()));
                                 item(
                                     ui,
@@ -3430,6 +3520,7 @@ impl App {
                         || self.confirm.is_some()
                         || self.install_prompt.is_some()
                         || self.open_folder.is_some()
+                        || self.open_folder_choice.is_some()
                         || self.search_replace.confirming()
                         || self.c_flags.is_open()
                         || self.goto_line.is_some()
@@ -3494,6 +3585,12 @@ impl App {
                     }
                 }
                 Tab::Hex(v) => v.show(ui),
+                Tab::Image(v) => {
+                    v.show(ui);
+                    if let Some(message) = v.message.take() {
+                        self.message = message;
+                    }
+                }
                 Tab::Settings => self.settings_tab(ui),
                 Tab::FileHistory(v) => v.show(ui, self.settings.diff_ignore_eol),
                 Tab::Stash(view) => {
@@ -3884,6 +3981,7 @@ impl App {
             }
         }
 
+        self.open_folder_choice_dialog(ctx);
         // Open folder
         if let Some(path) = &mut self.open_folder {
             let mut done = None;
@@ -3907,7 +4005,7 @@ impl App {
                     if p.is_dir() {
                         let p = workspace::canonical(&p).unwrap_or(p);
                         self.open_folder = None;
-                        self.set_root(p);
+                        self.open_picked_folder(p);
                     } else {
                         self.message = format!("Not a directory: {}", p.display());
                     }
@@ -5122,8 +5220,17 @@ fn load_recent() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+#[derive(Debug, PartialEq)]
+enum FolderTarget {
+    Here,
+    NewWindow,
+    /// Another folder is open in this window.
+    Ask,
+}
+
 fn save_recent(list: &[PathBuf]) {
-    if cfg!(feature = "tour") && std::env::var_os("EDITTR_TOUR_OUT").is_some() {
+    // Neither the screenshot tour nor the tests may touch the user's recent list.
+    if cfg!(test) || (cfg!(feature = "tour") && std::env::var_os("EDITTR_TOUR_OUT").is_some()) {
         return; // the screenshot tour must not touch the user's recent list
     }
     let Some(f) = recent_file() else { return };

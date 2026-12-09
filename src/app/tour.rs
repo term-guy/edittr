@@ -57,6 +57,7 @@ const STEPS: &[&str] = &[
     "paste-image-name",
     "notes-view",
     "new-note-title",
+    "open-folder-choice",
     "hex-view",
     "hex-comparison",
 ];
@@ -497,8 +498,12 @@ impl Tour {
                 app.side_open = true;
             }
             "new-note-title" => app.new_note_in(demo.join("tour-notes").join("work")),
-            "hex-view" | "hex-comparison" => {
+            "open-folder-choice" => {
                 app.note_title = None;
+                app.open_folder_choice = Some(demo.join("tour-notes"));
+            }
+            "hex-view" | "hex-comparison" => {
+                app.open_folder_choice = None;
                 app.side = Side::Explorer;
                 app.preview = None;
                 app.side_open = false;
