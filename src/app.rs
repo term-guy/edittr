@@ -4295,6 +4295,13 @@ fn language_name(ext: &str) -> &'static str {
         "swift" => "Swift",
         "kt" | "kts" => "Kotlin",
         "vue" => "Vue",
+        "less" => "Less",
+        "sass" => "Sass",
+        "cmake" | "CMakeLists.txt" => "CMake",
+        "tf" | "tfvars" | "hcl" => "Terraform",
+        "proto" => "Protocol Buffers",
+        "graphql" | "gql" => "GraphQL",
+        "ps1" | "psm1" | "psd1" => "PowerShell",
         "Dockerfile" | "dockerfile" | "Containerfile" | "containerfile" => "Dockerfile",
         "sql" => "SQL",
         _ => "Plain Text",
@@ -4717,9 +4724,12 @@ pub(super) struct EditorOut {
 }
 
 /// The language key for a path: its extension, or the file name (Makefile, Dockerfile, …).
-/// `Dockerfile.dev` / `Containerfile.prod` count as Dockerfiles.
+/// `Dockerfile.dev` / `Containerfile.prod` count as Dockerfiles, `CMakeLists.txt` as CMake.
 fn language_of(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if name.eq_ignore_ascii_case("CMakeLists.txt") {
+        return "CMakeLists.txt".to_string();
+    }
     if let Some(kind) = ["Dockerfile", "Containerfile"]
         .into_iter()
         .find(|k| name.starts_with(&format!("{k}.")))

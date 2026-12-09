@@ -1,0 +1,119 @@
+%YAML 1.2
+---
+# HCL: block headers, expressions, and quoted and heredoc templates.
+name: HCL
+file_extensions: [tf, tfvars, hcl, nomad]
+scope: source.hcl
+variables:
+  ident: '[\p{L}_][\p{L}\p{N}_-]*'
+contexts:
+  main:
+    - include: body
+
+  body:
+    - match: '(?<![\w.-])(terraform|required_providers|provider|resource|data|variable|output|locals|module|backend|provisioner|connection|lifecycle|dynamic|moved|removed|import|check|assert|expect_failures|run|ephemeral|job|group|task)\b(?![\w-]|[ \t]*[=.(])'
+      scope: keyword.declaration.block.hcl
+      push: block-header
+    - match: '(?<![\w.-]){{ident}}(?=[ \t]+(?:"|{{ident}}[ \t]*\{)|[ \t]*\{)'
+      scope: keyword.declaration.block.hcl
+      push: block-header
+    - include: code
+
+  block-header:
+    - include: comments
+    - match: '"'
+      scope: punctuation.definition.string.begin.hcl
+      push: quoted-string
+    - match: '{{ident}}'
+      scope: string.unquoted.label.hcl
+    - match: '(?=\S)'
+      pop: true
+
+  code:
+    - include: comments
+    - match: '<<-({{ident}})[ \t]*$'
+      scope: string.unquoted.heredoc.hcl
+      push: indented-heredoc
+    - match: '<<({{ident}})[ \t]*$'
+      scope: string.unquoted.heredoc.hcl
+      push: heredoc
+    - match: '"'
+      scope: punctuation.definition.string.begin.hcl
+      push: quoted-string
+    - match: '(?<![\w-]){{ident}}(?=[ \t]*(?:=(?!=)|:))'
+      scope: variable.other.key.hcl
+    - match: '\b(?:true|false|null)\b(?![\w-])'
+      scope: constant.language.hcl
+    - match: '\b(?:for|in|if)\b(?![\w-])'
+      scope: keyword.control.hcl
+    - match: '(?<!\w)[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b'
+      scope: constant.numeric.hcl
+    - match: '{{ident}}(?=[ \t]*\()'
+      scope: support.function.hcl
+    - match: '{{ident}}'
+      scope: variable.other.hcl
+    - match: '\{'
+      scope: punctuation.section.block.begin.hcl
+      push: block
+    - match: '=>|==|!=|<=|>=|&&|\|\||[-+*/%=!<>?:]'
+      scope: keyword.operator.hcl
+    - match: '[,.()\[\]~]'
+      scope: punctuation.separator.hcl
+
+  block:
+    - match: '\}'
+      scope: punctuation.section.block.end.hcl
+      pop: true
+    - include: body
+
+  comments:
+    - match: '(?:#|//).*$'
+      scope: comment.line.hcl
+    - match: '/\*'
+      scope: comment.block.hcl
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.hcl
+    - match: '\*/'
+      pop: true
+
+  quoted-string:
+    - meta_scope: string.quoted.double.hcl
+    - match: '"'
+      scope: punctuation.definition.string.end.hcl
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.hcl
+    - include: templates
+    - match: '$'
+      pop: true
+
+  heredoc:
+    - meta_scope: string.unquoted.heredoc.hcl
+    - match: '^\1[ \t]*$'
+      pop: true
+    - include: templates
+
+  indented-heredoc:
+    - meta_scope: string.unquoted.heredoc.hcl
+    - match: '^[ \t]*\1[ \t]*$'
+      pop: true
+    - include: templates
+
+  templates:
+    - match: '\$\$\{|%%\{'
+      scope: constant.character.escape.hcl
+    - match: '\$\{|%\{'
+      scope: punctuation.definition.template.begin.hcl
+      push: template
+
+  template:
+    - clear_scopes: 1
+    - meta_scope: meta.template.expression.hcl
+    - match: '\}'
+      scope: punctuation.definition.template.end.hcl
+      pop: true
+    - match: '\b(?:else|endif|endfor)\b'
+      scope: keyword.control.hcl
+    - include: code

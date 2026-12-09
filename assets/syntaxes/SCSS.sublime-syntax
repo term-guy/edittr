@@ -1,0 +1,159 @@
+%YAML 1.2
+---
+# SCSS (also used for Less and indented Sass): selectors, properties, $variables / @variables, @rules and
+# control directives, #{...} interpolation, functions, numbers with units, colors, // and /* */ comments.
+name: SCSS
+file_extensions: [scss, less, sass]
+scope: source.scss
+contexts:
+  main:
+    - include: comments
+    - include: at-rules
+    - include: variable-declaration
+    - include: property
+    - include: selector
+    - match: '\{'
+      scope: punctuation.section.block.begin.scss
+      push: main-block
+    - include: values
+
+  main-block:
+    - match: '\}'
+      scope: punctuation.section.block.end.scss
+      pop: true
+    - include: main
+
+  comments:
+    - match: '/\*'
+      scope: punctuation.definition.comment.scss
+      push: block-comment
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.scss
+
+  block-comment:
+    - meta_scope: comment.block.scss
+    - match: '\*/'
+      pop: true
+
+  at-rules:
+    - match: '(@)(mixin|function)\b\s*([\w-]+)?'
+      captures:
+        1: punctuation.definition.keyword.scss
+        0: keyword.control.at-rule.scss
+        3: entity.name.function.scss
+    - match: '(@)(include)\b\s*([\w.-]+)?'
+      captures:
+        0: keyword.control.at-rule.scss
+        3: variable.function.scss
+    - match: '(@)(use|forward|import|require)\b'
+      scope: keyword.control.import.scss
+    - match: '@(if|else\s+if|else|each|for|while|return|extend|content|at-root|debug|warn|error|media|supports|keyframes|-webkit-keyframes|font-face|page|charset|namespace|layer|container|property|plugin)\b'
+      scope: keyword.control.at-rule.scss
+    - match: '\b(from|through|to|in|and|or|not|only|as|with|show|hide)\b(?=\s)'
+      scope: keyword.operator.scss
+
+  variable-declaration:
+    - match: '([$@][\w-]+)\s*(:)(?!:)'
+      captures:
+        1: variable.other.scss
+        2: punctuation.separator.key-value.scss
+
+  # `name: value` (not `a:hover {` or a selector list continued on the next line).
+  property:
+    - match: '(-?[A-Za-z][\w-]*|--[\w-]+)\s*(:)(?!:)(?![^;{}]*\{)(?![^;{}]*,\s*$)'
+      captures:
+        1: support.type.property-name.scss
+        2: punctuation.separator.key-value.scss
+      push: property-value
+
+  property-value:
+    - match: ';'
+      scope: punctuation.terminator.scss
+      pop: true
+    - match: '(?=\}|$)'
+      pop: true
+    - match: '\{'
+      scope: punctuation.section.block.begin.scss
+      set: main-block
+    - include: comments
+    - include: values
+
+  selector:
+    - match: '&'
+      scope: keyword.other.parent-selector.scss
+    - match: '%[\w-]+'
+      scope: entity.other.placeholder.scss
+    - match: '\.[A-Za-z_-][\w-]*'
+      scope: entity.other.attribute-name.class.scss
+    - match: '#[A-Za-z_-][\w-]*'
+      scope: entity.other.attribute-name.id.scss
+    - match: '::?[A-Za-z-]+'
+      scope: entity.other.pseudo-class.scss
+    - match: '\[[^\]]*\]'
+      scope: entity.other.attribute-selector.scss
+    - match: '\b[a-z][\w-]*\b(?=[^;{}]*[{,]|\s*$)'
+      scope: entity.name.tag.scss
+    - include: interpolation
+
+  interpolation:
+    - match: '#\{'
+      scope: punctuation.section.interpolation.begin.scss
+      push: interpolation-body
+
+  interpolation-body:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.scss
+    - match: '\}'
+      scope: punctuation.section.interpolation.end.scss
+      pop: true
+    - include: values
+
+  values:
+    - include: interpolation
+    - match: '[$@][\w-]+'
+      scope: variable.other.scss
+    - match: '"'
+      scope: punctuation.definition.string.begin.scss
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.scss
+      push: single-string
+    - match: '#[0-9a-fA-F]{3,8}\b'
+      scope: constant.other.color.scss
+    - match: '(?<![\w-])[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?(%|[A-Za-z]+)?'
+      scope: constant.numeric.scss
+    - match: '!(important|default|global|optional)\b'
+      scope: keyword.other.important.scss
+    - match: '\b(true|false|null)\b'
+      scope: constant.language.scss
+    - match: '([\w-]+)(\()'
+      captures:
+        1: support.function.scss
+      push: arguments
+    - match: '[-+*/%=<>!]+|\b(and|or|not)\b'
+      scope: keyword.operator.scss
+    - match: '[,:;]'
+      scope: punctuation.separator.scss
+
+  arguments:
+    - match: '\)'
+      pop: true
+    - include: values
+
+  double-string:
+    - meta_scope: string.quoted.double.scss
+    - match: '"'
+      scope: punctuation.definition.string.end.scss
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.scss
+    - include: interpolation
+
+  single-string:
+    - meta_scope: string.quoted.single.scss
+    - match: "'"
+      scope: punctuation.definition.string.end.scss
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.scss
+    - include: interpolation

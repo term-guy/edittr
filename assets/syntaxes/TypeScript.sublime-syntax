@@ -1,0 +1,179 @@
+%YAML 1.2
+---
+# TypeScript: keywords, type annotations (built-in and named types), interfaces / type aliases / enums / classes,
+# decorators, template literals with ${...} code, regex literals, nested blocks.
+name: TypeScript
+file_extensions: [ts, mts, cts]
+scope: source.ts
+variables:
+  ident: '[A-Za-z_$][A-Za-z0-9_$]*'
+contexts:
+  main:
+    - include: code
+
+  code:
+    - include: comments
+    - include: literals
+    - match: '(@)({{ident}})'
+      captures:
+        1: punctuation.definition.annotation.ts
+        2: variable.annotation.ts
+    - match: '\b(import|export|from)\b'
+      scope: keyword.control.import.ts
+    - match: '\b(class|interface|enum|type|namespace|module)(\s+)({{ident}})(?!\s*[=:;,)])|\b(class|interface|enum|namespace|module)(\s+)({{ident}})'
+      captures:
+        1: storage.type.ts
+        3: entity.name.type.ts
+        4: storage.type.ts
+        6: entity.name.type.ts
+    - match: '\b(function)\b(\s*\*)?(\s*)({{ident}})?'
+      captures:
+        1: storage.type.function.ts
+        2: keyword.generator.asterisk.ts
+        4: entity.name.function.ts
+    - match: '\b(if|else|switch|case|default|for|while|do|return|break|continue|throw|try|catch|finally|await|yield|with|debugger)\b'
+      scope: keyword.control.ts
+    - match: '\b(var|let|const|function|class|interface|enum|type|namespace|module|declare|abstract|public|private|protected|readonly|static|async|get|set|extends|implements|override|accessor|satisfies|keyof|typeof|infer|unique|asserts|is|as|in|of|new|delete|void|instanceof|using)\b'
+      scope: storage.modifier.ts
+    - match: '\b(true|false|null|undefined|NaN|Infinity)\b'
+      scope: constant.language.ts
+    - match: '\b(this|super|arguments)\b'
+      scope: variable.language.ts
+    - match: '\b(string|number|boolean|any|unknown|never|object|bigint|symbol)\b(?!\s*[:(])'
+      scope: support.type.primitive.ts
+    - match: '\b[A-Z][A-Z0-9_]+\b(?![a-z])'
+      scope: variable.other.constant.ts
+    - match: '\b[A-Z][A-Za-z0-9_$]*\b'
+      scope: support.class.ts
+    - match: '({{ident}})\s*(?=(\?\.)?\(|<[^<>()]*>\s*\()'
+      captures:
+        1: variable.function.ts
+    - match: '(\#?{{ident}})(\??)\s*(?=:(?!:))'
+      captures:
+        1: variable.other.property.ts
+    - match: '\{'
+      scope: punctuation.section.block.begin.ts
+      push: block
+    - match: '\('
+      scope: punctuation.section.group.begin.ts
+      push: group
+    - match: '\['
+      scope: punctuation.section.brackets.begin.ts
+      push: brackets
+    - match: '(=>|\?\?=?|\?\.|\.\.\.|[-+*/%=!<>&|^~]+)'
+      scope: keyword.operator.ts
+    - match: '[;,.:?]'
+      scope: punctuation.separator.ts
+
+  # A `/` starts a regex only where an expression can begin.
+  regex-start:
+    - match: '(?:(?<=[(,=:\[!&|?{};])|(?<=return)|(?<=typeof)|^)\s*(/)(?![/*])'
+      captures:
+        1: punctuation.definition.string.begin.ts
+      push: regex
+
+  literals:
+    - match: '"'
+      scope: punctuation.definition.string.begin.ts
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.ts
+      push: single-string
+    - match: '`'
+      scope: punctuation.definition.string.begin.ts
+      push: template
+    - include: regex-start
+    - match: '\b(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|([0-9][0-9_]*)?\.?[0-9][0-9_]*([eE][+-]?[0-9_]+)?)n?\b'
+      scope: constant.numeric.ts
+
+  block:
+    - match: '\}'
+      scope: punctuation.section.block.end.ts
+      pop: true
+    - include: code
+
+  group:
+    - match: '\)'
+      scope: punctuation.section.group.end.ts
+      pop: true
+    - include: code
+
+  brackets:
+    - match: '\]'
+      scope: punctuation.section.brackets.end.ts
+      pop: true
+    - include: code
+
+  comments:
+    - match: '/\*'
+      scope: punctuation.definition.comment.ts
+      push: block-comment
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.ts
+
+  block-comment:
+    - meta_scope: comment.block.ts
+    - match: '\*/'
+      pop: true
+
+  escapes:
+    - match: '\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.|$)'
+      scope: constant.character.escape.ts
+
+  double-string:
+    - meta_scope: string.quoted.double.ts
+    - match: '"'
+      scope: punctuation.definition.string.end.ts
+      pop: true
+    - include: escapes
+    - match: '(?<!\\)$\n?'
+      pop: true
+
+  single-string:
+    - meta_scope: string.quoted.single.ts
+    - match: "'"
+      scope: punctuation.definition.string.end.ts
+      pop: true
+    - include: escapes
+    - match: '(?<!\\)$\n?'
+      pop: true
+
+  template:
+    - meta_scope: string.template.ts
+    - match: '`'
+      scope: punctuation.definition.string.end.ts
+      pop: true
+    - include: escapes
+    - match: '\$\{'
+      scope: punctuation.section.interpolation.begin.ts
+      push: interpolation
+
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.ts
+    - match: '\}'
+      scope: punctuation.section.interpolation.end.ts
+      pop: true
+    - include: code
+
+  regex:
+    - meta_scope: string.regexp.ts
+    - match: '(/)([dgimsuvy]*)'
+      captures:
+        1: punctuation.definition.string.end.ts
+        2: keyword.other.flags.ts
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.ts
+    - match: '\['
+      push: regex-class
+    - match: '$\n?'
+      pop: true
+
+  regex-class:
+    - match: '\\.'
+      scope: constant.character.escape.ts
+    - match: '\]'
+      pop: true
+    - match: '$\n?'
+      pop: true

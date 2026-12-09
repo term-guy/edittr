@@ -1,0 +1,70 @@
+%YAML 1.2
+---
+# GraphQL: operations, schema declarations, variables, directives, and descriptions.
+name: GraphQL
+file_extensions: [graphql, gql, graphqls]
+scope: source.graphql
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+contexts:
+  main:
+    - match: '(\${{ident}})[ \t]*(:)[ \t]*(\[*)[ \t]*({{ident}})'
+      captures:
+        1: variable.other.graphql
+        2: punctuation.separator.graphql
+        3: punctuation.section.brackets.begin.graphql
+        4: entity.name.type.graphql
+    - include: literals
+    - match: '(\b(?:type|input|enum|interface|union|scalar|on)\b)[ \t]+({{ident}})'
+      captures:
+        1: keyword.declaration.graphql
+        2: entity.name.type.graphql
+    - match: '(\b(?:query|mutation|subscription|fragment)\b)[ \t]+({{ident}})'
+      captures:
+        1: keyword.declaration.graphql
+        2: entity.name.function.graphql
+    - match: '\b(?:query|mutation|subscription|fragment|type|input|enum|interface|union|scalar|schema|directive|extend|on|implements|repeatable)\b'
+      scope: keyword.declaration.graphql
+    - match: '\b(?:Int|Float|String|Boolean|ID)\b'
+      scope: support.type.graphql
+    - match: '(:)[ \t]*(\[*)[ \t]*([A-Z][A-Za-z0-9_]*)\b'
+      captures:
+        1: punctuation.separator.graphql
+        2: punctuation.section.brackets.begin.graphql
+        3: entity.name.type.graphql
+    - match: '\b[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*\b'
+      scope: entity.name.type.graphql
+    - match: '[!&():=\[\]{|},]|\.\.\.'
+      scope: punctuation.separator.graphql
+
+  literals:
+    - match: '#.*$'
+      scope: comment.line.number-sign.graphql
+    - match: '"""'
+      scope: punctuation.definition.string.begin.graphql
+      push: block-string
+    - match: '"'
+      scope: punctuation.definition.string.begin.graphql
+      push: quoted-string
+    - match: '\${{ident}}'
+      scope: variable.other.graphql
+    - match: '@{{ident}}'
+      scope: support.function.directive.graphql
+    - match: '\b(?:true|false|null)\b'
+      scope: constant.language.graphql
+    - match: '(?<!\w)-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\b'
+      scope: constant.numeric.graphql
+
+  quoted-string:
+    - meta_scope: string.quoted.double.graphql
+    - match: '"|$'
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.graphql
+
+  block-string:
+    - meta_scope: string.quoted.triple.graphql
+    - match: '\\"""'
+      scope: constant.character.escape.graphql
+    - match: '"""'
+      pop: true

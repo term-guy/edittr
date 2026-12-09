@@ -1,0 +1,63 @@
+%YAML 1.2
+---
+# Zig: keywords, @builtins, primitive and named types, fn names, strings (\\ multi-line too), chars, numbers, comments.
+name: Zig
+file_extensions: [zig, zon]
+scope: source.zig
+contexts:
+  main:
+    - match: '//[/!].*$\n?'
+      scope: comment.line.documentation.zig
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.zig
+    - match: '\\\\.*$\n?'
+      scope: string.quoted.other.multiline.zig
+    - match: '"'
+      scope: punctuation.definition.string.begin.zig
+      push: string
+    - match: '''(\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\''])'''
+      scope: string.quoted.single.zig
+    - match: '@"'
+      scope: punctuation.definition.string.begin.zig
+      push: string
+    - match: '@[A-Za-z_][A-Za-z0-9_]*'
+      scope: support.function.builtin.zig
+    - match: '\b(fn)(\s+)([A-Za-z_][A-Za-z0-9_]*)'
+      captures:
+        1: storage.type.function.zig
+        3: entity.name.function.zig
+    - match: '\b(const|var)(\s+)([A-Z][A-Za-z0-9_]*)(?=\s*(:[^=]*)?=\s*(struct|enum|union|opaque|error)\b)'
+      captures:
+        1: storage.modifier.zig
+        3: entity.name.type.zig
+    - match: '\b(if|else|switch|while|for|break|continue|return|try|catch|orelse|defer|errdefer|unreachable|suspend|resume|nosuspend|await|async|and|or)\b'
+      scope: keyword.control.zig
+    - match: '\b(const|var|fn|pub|extern|export|inline|noinline|comptime|volatile|align|linksection|callconv|threadlocal|allowzero|packed|struct|enum|union|opaque|error|test|usingnamespace|anytype|asm|addrspace|noalias)\b'
+      scope: storage.modifier.zig
+    - match: '\b(true|false|null|undefined)\b'
+      scope: constant.language.zig
+    - match: '\b([iu][0-9]+|isize|usize|c_(short|ushort|int|uint|long|ulong|longlong|ulonglong|longdouble|char)|f16|f32|f64|f80|f128|bool|void|noreturn|type|anyerror|anyframe|anyopaque|comptime_int|comptime_float)\b'
+      scope: support.type.primitive.zig
+    - match: '\b(0x[0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?([pP][-+]?[0-9_]+)?|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][-+]?[0-9_]+)?)\b'
+      scope: constant.numeric.zig
+    - match: '\b[A-Z][A-Z0-9_]+\b(?![a-z])'
+      scope: variable.other.constant.zig
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: support.class.zig
+    - match: '\b([a-z_][A-Za-z0-9_]*)\s*(?=\()'
+      captures:
+        1: variable.function.zig
+    - match: '(=>|\+\+|\*\*|\|\||\.\*|\.\?|[-+*/%=!<>&|^~]+%?=?)'
+      scope: keyword.operator.zig
+    - match: '[;,.:(){}\[\]]'
+      scope: punctuation.separator.zig
+
+  string:
+    - meta_scope: string.quoted.double.zig
+    - match: '"'
+      scope: punctuation.definition.string.end.zig
+      pop: true
+    - match: '\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)'
+      scope: constant.character.escape.zig
+    - match: '$\n?'
+      pop: true

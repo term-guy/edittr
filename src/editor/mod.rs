@@ -2485,10 +2485,12 @@ fn toggle_comment(st: &mut State, text: &mut String, ix: &LineIndex, token: &str
 /// Line comment token for a file extension.
 pub fn comment_token(ext: &str) -> Option<&'static str> {
     Some(match ext {
-        "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "go" | "java"
-        | "cs" | "swift" | "kt" | "kts" | "scala" | "dart" | "zig" | "php" | "jsonc" | "proto" | "glsl" | "wgsl" => "//",
-        "py" | "pyi" | "sh" | "bash" | "zsh" | "fish" | "rb" | "toml" | "yaml" | "yml" | "pl" | "r" | "cmake" | "mk" | "conf" | "ini"
-        | "dockerfile" | "Dockerfile" | "Containerfile" | "containerfile" | "nix" | "ex" | "exs" | "jl" | "ps1" => "#",
+        "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
+        | "java" | "cs" | "swift" | "kt" | "kts" | "scala" | "dart" | "zig" | "php" | "jsonc" | "proto" | "glsl" | "wgsl" | "scss"
+        | "less" | "sass" => "//",
+        "py" | "pyi" | "sh" | "bash" | "zsh" | "fish" | "rb" | "toml" | "yaml" | "yml" | "pl" | "r" | "cmake" | "CMakeLists.txt" | "mk"
+        | "conf" | "ini" | "dockerfile" | "Dockerfile" | "Containerfile" | "containerfile" | "nix" | "ex" | "exs" | "jl" | "ps1"
+        | "psm1" | "psd1" | "tf" | "tfvars" | "hcl" | "nomad" | "graphql" | "gql" | "graphqls" => "#",
         "lua" | "sql" | "hs" | "elm" | "ada" => "--",
         "lisp" | "clj" | "el" | "scm" => ";",
         "tex" | "erl" => "%",

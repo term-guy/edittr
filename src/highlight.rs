@@ -31,8 +31,9 @@ fn assets() -> &'static Assets {
     })
 }
 
-/// Grammars the bundled set lacks: config files (INI, .env, TOML), Kotlin, Swift, Dockerfile and Vue.
-const EXTRA_SYNTAXES: [&str; 7] = [
+/// Grammars the bundled set lacks: config files (INI, .env, TOML), Kotlin, Swift, Dockerfile, Vue, TypeScript (+ TSX),
+/// SCSS (also Less and Sass), Zig, CMake, Terraform / HCL, Protocol Buffers, GraphQL and PowerShell.
+const EXTRA_SYNTAXES: [&str; 16] = [
     include_str!("../assets/syntaxes/INI.sublime-syntax"),
     include_str!("../assets/syntaxes/Dotenv.sublime-syntax"),
     include_str!("../assets/syntaxes/TOML.sublime-syntax"),
@@ -40,6 +41,15 @@ const EXTRA_SYNTAXES: [&str; 7] = [
     include_str!("../assets/syntaxes/Swift.sublime-syntax"),
     include_str!("../assets/syntaxes/Dockerfile.sublime-syntax"),
     include_str!("../assets/syntaxes/Vue.sublime-syntax"),
+    include_str!("../assets/syntaxes/TypeScript.sublime-syntax"),
+    include_str!("../assets/syntaxes/TypeScriptReact.sublime-syntax"),
+    include_str!("../assets/syntaxes/SCSS.sublime-syntax"),
+    include_str!("../assets/syntaxes/Zig.sublime-syntax"),
+    include_str!("../assets/syntaxes/CMake.sublime-syntax"),
+    include_str!("../assets/syntaxes/HCL.sublime-syntax"),
+    include_str!("../assets/syntaxes/Protobuf.sublime-syntax"),
+    include_str!("../assets/syntaxes/GraphQL.sublime-syntax"),
+    include_str!("../assets/syntaxes/PowerShell.sublime-syntax"),
 ];
 
 fn syntaxes() -> SyntaxSet {
@@ -181,10 +191,8 @@ fn syntax(lang: &str) -> Option<&'static SyntaxReference> {
     ss.find_syntax_by_name(lang)
         .or_else(|| ss.find_syntax_by_extension(lang))
         .or_else(|| match lang {
-            // The bundled syntax set has no TypeScript grammar.
-            "ts" | "tsx" | "mts" | "cts" | "TypeScript" | "TypeScript React" | "jsx" | "mjs" | "cjs" | "JavaScript React" => {
-                ss.find_syntax_by_extension("js")
-            }
+            // The bundled JavaScript grammar has no JSX / module-extension entries.
+            "jsx" | "mjs" | "cjs" | "JavaScript React" => ss.find_syntax_by_extension("js"),
             _ => None,
         })
 }
@@ -1050,5 +1058,264 @@ mod tests {
             "<template>\n  <p>{{ count + 1 }}</p>\n</template>\n<script>\nexport default { data() { return { count: 0 } } }\n</script>\n",
         );
         assert!(has(&vue, "1", Part::Number) && has(&vue, "export", Part::Keyword), "{vue:?}");
+    }
+
+    #[test]
+    fn typescript_scss_zig_cmake_grammars() {
+        for (lang, name) in [
+            ("ts", "TypeScript"),
+            ("mts", "TypeScript"),
+            ("TypeScript", "TypeScript"),
+            ("tsx", "TypeScript React"),
+            ("jsx", "JavaScript"),
+            ("scss", "SCSS"),
+            ("less", "SCSS"),
+            ("zig", "Zig"),
+            ("cmake", "CMake"),
+            ("CMakeLists.txt", "CMake"),
+        ] {
+            assert_eq!(syntax(lang).map(|s| s.name.as_str()), Some(name), "{lang}");
+        }
+        let highlighter = Highlighter::new(theme(true));
+        let parts = |lang: &str, text: &str| {
+            let syntax = syntax(lang).unwrap();
+            let mut state = (ParseState::new(syntax), HighlightState::new(&highlighter, ScopeStack::new()));
+            let mut out = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let (spans, _) = highlight_line(line, &mut state, &highlighter, false, Color32::WHITE, &mut ScopeCache::new());
+                out.extend(
+                    spans
+                        .into_iter()
+                        .map(|s| (line[s.range.start.min(line.len())..s.range.end.min(line.len())].to_string(), s.part)),
+                );
+            }
+            out
+        };
+        let has = |spans: &[(String, Part)], text: &str, part: Part| spans.iter().any(|(t, p)| t.trim() == text && *p == part);
+
+        let ts = parts(
+            "ts",
+            "interface User { name: string; id?: number }\nexport function greet(u: User): string {\n    const re = /a[/]b/g; // note\n    return `hi ${u.name.toUpperCase()}`;\n}\n",
+        );
+        assert!(
+            has(&ts, "User", Part::Type) && has(&ts, "string", Part::Type) && has(&ts, "greet", Part::Function),
+            "{ts:?}"
+        );
+        assert!(
+            has(&ts, "interface", Part::Keyword) && has(&ts, "return", Part::Keyword) && has(&ts, "// note", Part::Comment),
+            "{ts:?}"
+        );
+        assert!(!has(&ts, "toUpperCase", Part::String) && has(&ts, "hi", Part::String), "{ts:?}");
+        assert!(
+            ts.iter().any(|(t, p)| t.contains("a[/]b") && *p == Part::String),
+            "regex literal: {ts:?}"
+        );
+
+        let tsx = parts(
+            "tsx",
+            "const [n, setN] = useState<number>(0);\nreturn (\n  <div className=\"box\">\n    Count: {n + 1}\n    <Button onClick={() => setN(n)} />\n  </div>\n);\nconst x = 1;\n",
+        );
+        assert!(!has(&tsx, "useState", Part::Type) && has(&tsx, "number", Part::Type), "{tsx:?}");
+        assert!(
+            has(&tsx, "box", Part::String) && has(&tsx, "1", Part::Number) && !has(&tsx, "div", Part::Keyword),
+            "{tsx:?}"
+        );
+        assert!(!tsx.iter().any(|(t, p)| t.contains("Count") && *p == Part::String), "{tsx:?}");
+        assert!(
+            has(&tsx, "const", Part::Keyword) && tsx.iter().filter(|(t, _)| t.trim() == "const").count() == 2,
+            "after JSX: {tsx:?}"
+        );
+
+        let scss = parts(
+            "scss",
+            "@use 'sass:math';\n$gap: 8px; // spacing\n.card:hover, a {\n  margin: math.div($gap, 2) !important;\n  &--wide { width: #{$gap * 2}; color: #fff; }\n}\n",
+        );
+        assert!(
+            has(&scss, "$gap", Part::Variable) && has(&scss, "8px", Part::Number) && has(&scss, "// spacing", Part::Comment),
+            "{scss:?}"
+        );
+        assert!(
+            has(&scss, "margin", Part::Type) && has(&scss, "'sass:math'", Part::String) || has(&scss, "sass:math", Part::String),
+            "{scss:?}"
+        );
+        assert!(has(&scss, "div", Part::Function) && has(&scss, "#fff", Part::Constant), "{scss:?}");
+
+        let zig = parts(
+            "zig",
+            "const std = @import(\"std\");\nconst Point = struct { x: i32 };\npub fn main() !void {\n    // hi\n    const p: u8 = 0x10;\n}\n",
+        );
+        assert!(
+            has(&zig, "@import", Part::Function) && has(&zig, "Point", Part::Type) && has(&zig, "main", Part::Function),
+            "{zig:?}"
+        );
+        assert!(
+            has(&zig, "i32", Part::Type) && has(&zig, "0x10", Part::Number) && has(&zig, "// hi", Part::Comment),
+            "{zig:?}"
+        );
+
+        let cmake = parts(
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\n# build\nif(WIN32)\n  add_executable(app main.c \"${SRC_DIR}/x.c\")\nendif()\ntarget_link_libraries(app PRIVATE $<TARGET_FILE:lib>)\n",
+        );
+        assert!(
+            has(&cmake, "add_executable", Part::Function) && has(&cmake, "if", Part::Keyword) && has(&cmake, "# build", Part::Comment),
+            "{cmake:?}"
+        );
+        assert!(
+            has(&cmake, "3.20", Part::Number) && has(&cmake, "PRIVATE", Part::Constant),
+            "{cmake:?}"
+        );
+        assert!(
+            cmake.iter().any(|(t, p)| t.contains("SRC_DIR") && *p == Part::Variable),
+            "{cmake:?}"
+        );
+    }
+
+    #[test]
+    fn hcl_proto_graphql_powershell_grammars() {
+        for (lang, name) in [
+            ("tf", "HCL"),
+            ("tfvars", "HCL"),
+            ("hcl", "HCL"),
+            ("nomad", "HCL"),
+            ("proto", "Protocol Buffers"),
+            ("graphql", "GraphQL"),
+            ("gql", "GraphQL"),
+            ("graphqls", "GraphQL"),
+            ("ps1", "PowerShell"),
+            ("psm1", "PowerShell"),
+            ("psd1", "PowerShell"),
+        ] {
+            assert_eq!(syntax(lang).map(|s| s.name.as_str()), Some(name), "{lang}");
+        }
+        let highlighter = Highlighter::new(theme(true));
+        // Highlights `text` line by line (keeping the parser state) and returns (text, part) of every span.
+        let parts = |lang: &str, text: &str| {
+            let syntax = syntax(lang).unwrap();
+            let mut state = (ParseState::new(syntax), HighlightState::new(&highlighter, ScopeStack::new()));
+            let mut out = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let (spans, _) = highlight_line(line, &mut state, &highlighter, false, Color32::WHITE, &mut ScopeCache::new());
+                out.extend(
+                    spans
+                        .into_iter()
+                        .map(|s| (line[s.range.start.min(line.len())..s.range.end.min(line.len())].to_string(), s.part)),
+                );
+            }
+            out
+        };
+        let has = |spans: &[(String, Part)], text: &str, part: Part| spans.iter().any(|(t, p)| t.trim() == text && *p == part);
+
+        let hcl = parts(
+            "tf",
+            r#"resource "aws_instance" "web" {
+  name = "web-${format("%02d", 42)}"
+  config = <<-CONFIG
+    port = ${var.port}
+    CONFIG
+  script = <<SCRIPT
+echo ready
+SCRIPT
+  enabled = true # setup
+}
+"#,
+        );
+        assert!(
+            has(&hcl, "resource", Part::Keyword) && has(&hcl, "aws_instance", Part::String),
+            "{hcl:?}"
+        );
+        assert!(has(&hcl, "name", Part::Variable) && has(&hcl, "# setup", Part::Comment), "{hcl:?}");
+        assert!(has(&hcl, "format", Part::Function) && has(&hcl, "42", Part::Number), "{hcl:?}");
+        assert!(
+            has(&hcl, "port", Part::Variable) && has(&hcl, "echo ready", Part::String),
+            "{hcl:?}"
+        );
+        assert!(!has(&hcl, "format", Part::String) && !has(&hcl, "42", Part::String), "{hcl:?}");
+
+        let proto = parts(
+            "proto",
+            "syntax = \"proto3\";\n// Wire format\nmessage Request { string name = 1; }\nservice Greeter { rpc Greet(Request) returns (Reply); }\n",
+        );
+        assert!(
+            has(&proto, "message", Part::Keyword) && has(&proto, "Request", Part::Type),
+            "{proto:?}"
+        );
+        assert!(has(&proto, "string", Part::Type) && has(&proto, "Greet", Part::Type), "{proto:?}");
+        assert!(has(&proto, "name", Part::Variable) && has(&proto, "1", Part::Number), "{proto:?}");
+        assert!(
+            has(&proto, "proto3", Part::String) && has(&proto, "// Wire format", Part::Comment),
+            "{proto:?}"
+        );
+
+        let graphql = parts(
+            "graphql",
+            r#""""Public API
+description"""
+type Query { user(id: ID!): User }
+# Lookup
+query FindUser($id: ID!, $limit: Int = 5) {
+  user(id: $id) @include(if: true) { name }
+}
+"#,
+        );
+        assert!(
+            has(&graphql, "query", Part::Keyword) && has(&graphql, "Query", Part::Type),
+            "{graphql:?}"
+        );
+        assert!(
+            has(&graphql, "FindUser", Part::Function) && has(&graphql, "@include", Part::Function),
+            "{graphql:?}"
+        );
+        assert!(
+            has(&graphql, "$id", Part::Variable) && has(&graphql, "5", Part::Number),
+            "{graphql:?}"
+        );
+        assert!(
+            has(&graphql, "Public API", Part::String) && has(&graphql, "# Lookup", Part::Comment),
+            "{graphql:?}"
+        );
+
+        let powershell = parts(
+            "ps1",
+            r#"IF ([int]$count -eq 7) {
+  Write-Output -InputObject "Count: $count / $(Get-Date -Format 'yyyy')"
+  $report = @"
+Value: ${script:count}
+"@
+  $literal = @'
+Leave $count alone
+'@
+  # Done
+}
+"#,
+        );
+        assert!(
+            has(&powershell, "IF", Part::Keyword) && has(&powershell, "int", Part::Type),
+            "{powershell:?}"
+        );
+        assert!(
+            has(&powershell, "Write-Output", Part::Function) && has(&powershell, "Get-Date", Part::Function),
+            "{powershell:?}"
+        );
+        assert!(
+            has(&powershell, "-eq", Part::Operator) && has(&powershell, "-InputObject", Part::Variable),
+            "{powershell:?}"
+        );
+        assert!(
+            has(&powershell, "7", Part::Number) && has(&powershell, "# Done", Part::Comment),
+            "{powershell:?}"
+        );
+        assert!(
+            has(&powershell, "Count:", Part::String) && has(&powershell, "${script:count}", Part::Variable),
+            "{powershell:?}"
+        );
+        assert!(
+            has(&powershell, "Leave $count alone", Part::String) && has(&powershell, "$count", Part::Variable),
+            "{powershell:?}"
+        );
+        assert!(
+            !has(&powershell, "Get-Date", Part::String) && !has(&powershell, "$count", Part::String),
+            "{powershell:?}"
+        );
     }
 }

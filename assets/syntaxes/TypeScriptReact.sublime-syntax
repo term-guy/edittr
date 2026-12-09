@@ -1,0 +1,246 @@
+%YAML 1.2
+---
+# TypeScript React (TSX): the TypeScript grammar plus JSX elements. TypeScript: keywords, type annotations (built-in and named types), interfaces / type aliases / enums / classes,
+# decorators, template literals with ${...} code, regex literals, nested blocks.
+name: TypeScript React
+file_extensions: [tsx]
+scope: source.tsx
+variables:
+  ident: '[A-Za-z_$][A-Za-z0-9_$]*'
+contexts:
+  main:
+    - include: code
+
+  code:
+    - include: comments
+    - include: jsx
+    - include: literals
+    - match: '(@)({{ident}})'
+      captures:
+        1: punctuation.definition.annotation.tsx
+        2: variable.annotation.tsx
+    - match: '\b(import|export|from)\b'
+      scope: keyword.control.import.tsx
+    - match: '\b(class|interface|enum|type|namespace|module)(\s+)({{ident}})(?!\s*[=:;,)])|\b(class|interface|enum|namespace|module)(\s+)({{ident}})'
+      captures:
+        1: storage.type.tsx
+        3: entity.name.type.tsx
+        4: storage.type.tsx
+        6: entity.name.type.tsx
+    - match: '\b(function)\b(\s*\*)?(\s*)({{ident}})?'
+      captures:
+        1: storage.type.function.tsx
+        2: keyword.generator.asterisk.tsx
+        4: entity.name.function.tsx
+    - match: '\b(if|else|switch|case|default|for|while|do|return|break|continue|throw|try|catch|finally|await|yield|with|debugger)\b'
+      scope: keyword.control.tsx
+    - match: '\b(var|let|const|function|class|interface|enum|type|namespace|module|declare|abstract|public|private|protected|readonly|static|async|get|set|extends|implements|override|accessor|satisfies|keyof|typeof|infer|unique|asserts|is|as|in|of|new|delete|void|instanceof|using)\b'
+      scope: storage.modifier.tsx
+    - match: '\b(true|false|null|undefined|NaN|Infinity)\b'
+      scope: constant.language.tsx
+    - match: '\b(this|super|arguments)\b'
+      scope: variable.language.tsx
+    - match: '\b(string|number|boolean|any|unknown|never|object|bigint|symbol)\b(?!\s*[:(])'
+      scope: support.type.primitive.tsx
+    - match: '\b[A-Z][A-Z0-9_]+\b(?![a-z])'
+      scope: variable.other.constant.tsx
+    - match: '\b[A-Z][A-Za-z0-9_$]*\b'
+      scope: support.class.tsx
+    - match: '({{ident}})\s*(?=(\?\.)?\(|<[^<>()]*>\s*\()'
+      captures:
+        1: variable.function.tsx
+    - match: '(\#?{{ident}})(\??)\s*(?=:(?!:))'
+      captures:
+        1: variable.other.property.tsx
+    - match: '\{'
+      scope: punctuation.section.block.begin.tsx
+      push: block
+    - match: '\('
+      scope: punctuation.section.group.begin.tsx
+      push: group
+    - match: '\['
+      scope: punctuation.section.brackets.begin.tsx
+      push: brackets
+    - match: '(=>|\?\?=?|\?\.|\.\.\.|[-+*/%=!<>&|^~]+)'
+      scope: keyword.operator.tsx
+    - match: '[;,.:?]'
+      scope: punctuation.separator.tsx
+
+  # A `/` starts a regex only where an expression can begin.
+  regex-start:
+    - match: '(?:(?<=[(,=:\[!&|?{};])|(?<=return)|(?<=typeof)|^)\s*(/)(?![/*])'
+      captures:
+        1: punctuation.definition.string.begin.tsx
+      push: regex
+
+  literals:
+    - match: '"'
+      scope: punctuation.definition.string.begin.tsx
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.tsx
+      push: single-string
+    - match: '`'
+      scope: punctuation.definition.string.begin.tsx
+      push: template
+    - include: regex-start
+    - match: '\b(0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|([0-9][0-9_]*)?\.?[0-9][0-9_]*([eE][+-]?[0-9_]+)?)n?\b'
+      scope: constant.numeric.tsx
+
+  block:
+    - match: '\}'
+      scope: punctuation.section.block.end.tsx
+      pop: true
+    - include: code
+
+  group:
+    - match: '\)'
+      scope: punctuation.section.group.end.tsx
+      pop: true
+    - include: code
+
+  brackets:
+    - match: '\]'
+      scope: punctuation.section.brackets.end.tsx
+      pop: true
+    - include: code
+
+  comments:
+    - match: '/\*'
+      scope: punctuation.definition.comment.tsx
+      push: block-comment
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.tsx
+
+  block-comment:
+    - meta_scope: comment.block.tsx
+    - match: '\*/'
+      pop: true
+
+  escapes:
+    - match: '\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|.|$)'
+      scope: constant.character.escape.tsx
+
+  double-string:
+    - meta_scope: string.quoted.double.tsx
+    - match: '"'
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+    - include: escapes
+    - match: '(?<!\\)$\n?'
+      pop: true
+
+  single-string:
+    - meta_scope: string.quoted.single.tsx
+    - match: "'"
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+    - include: escapes
+    - match: '(?<!\\)$\n?'
+      pop: true
+
+  template:
+    - meta_scope: string.template.tsx
+    - match: '`'
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+    - include: escapes
+    - match: '\$\{'
+      scope: punctuation.section.interpolation.begin.tsx
+      push: interpolation
+
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.tsx
+    - match: '\}'
+      scope: punctuation.section.interpolation.end.tsx
+      pop: true
+    - include: code
+
+  regex:
+    - meta_scope: string.regexp.tsx
+    - match: '(/)([dgimsuvy]*)'
+      captures:
+        1: punctuation.definition.string.end.tsx
+        2: keyword.other.flags.tsx
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.tsx
+    - match: '\['
+      push: regex-class
+    - match: '$\n?'
+      pop: true
+
+  regex-class:
+    - match: '\\.'
+      scope: constant.character.escape.tsx
+    - match: '\]'
+      pop: true
+    - match: '$\n?'
+      pop: true
+
+  # JSX: `<Tag` where an expression can start (not `a<b`, not `useState<T>(` generics).
+  jsx:
+    - match: '(?<![\w$)\]])(<)(/?)([A-Za-z][\w.:-]*)?(?=[\s/>])'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: punctuation.definition.tag.begin.tsx
+        3: entity.name.tag.tsx
+      push: jsx-tag
+
+  jsx-tag:
+    - match: '/>'
+      scope: punctuation.definition.tag.end.tsx
+      pop: true
+    - match: '>'
+      scope: punctuation.definition.tag.end.tsx
+      set: jsx-children
+    - match: '\{'
+      scope: punctuation.section.embedded.begin.tsx
+      push: jsx-expression
+    - match: '[A-Za-z_][\w:-]*'
+      scope: entity.other.attribute-name.tsx
+    - match: '='
+      scope: punctuation.separator.key-value.tsx
+    - match: '"'
+      scope: punctuation.definition.string.begin.tsx
+      push: jsx-attribute-double
+    - match: "'"
+      scope: punctuation.definition.string.begin.tsx
+      push: jsx-attribute-single
+    - include: comments
+
+  # Between an opening and its closing tag: text, nested elements and {expressions}.
+  jsx-children:
+    - match: '(</)([A-Za-z][\w.:-]*)?\s*(>)'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx
+        3: punctuation.definition.tag.end.tsx
+      pop: true
+    - match: '(<)([A-Za-z][\w.:-]*)?(?=[\s/>])'
+      captures:
+        1: punctuation.definition.tag.begin.tsx
+        2: entity.name.tag.tsx
+      push: jsx-tag
+    - match: '\{'
+      scope: punctuation.section.embedded.begin.tsx
+      push: jsx-expression
+
+  jsx-expression:
+    - match: '\}'
+      scope: punctuation.section.embedded.end.tsx
+      pop: true
+    - include: code
+
+  jsx-attribute-double:
+    - meta_scope: string.quoted.double.tsx
+    - match: '"'
+      scope: punctuation.definition.string.end.tsx
+      pop: true
+
+  jsx-attribute-single:
+    - meta_scope: string.quoted.single.tsx
+    - match: "'"
+      scope: punctuation.definition.string.end.tsx
+      pop: true

@@ -1,0 +1,75 @@
+%YAML 1.2
+---
+# Protocol Buffers: declarations, fields, RPC signatures, and options.
+name: Protocol Buffers
+file_extensions: [proto]
+scope: source.proto
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  qualified: '\.?{{ident}}(?:\.{{ident}})*'
+contexts:
+  main:
+    - include: comments
+    - match: '(\b(?:message|enum|service|rpc|oneof|extend|group)\b)[ \t]+({{qualified}})'
+      captures:
+        1: keyword.declaration.proto
+        2: entity.name.type.proto
+    - match: '\b(?:syntax|edition|package|import|option|message|enum|service|rpc|oneof|extend|group|returns|stream|public|weak|optional|required|repeated|reserved|extensions|to|max|map)\b'
+      scope: keyword.other.proto
+    - match: '\b(?:double|float|int32|int64|uint32|uint64|sint32|sint64|fixed32|fixed64|sfixed32|sfixed64|bool|string|bytes)\b'
+      scope: support.type.proto
+    - match: '\b(?:true|false|inf|nan)\b'
+      scope: constant.language.proto
+    - match: '{{qualified}}(?=[ \t]+{{ident}}[ \t]*=|[ \t]*[,>])'
+      scope: entity.name.type.proto
+    - match: '(\()[ \t]*(?:(stream)[ \t]+)?({{qualified}})(?=[ \t]*\))'
+      captures:
+        1: punctuation.section.parens.begin.proto
+        2: keyword.other.proto
+        3: entity.name.type.proto
+    - match: '{{ident}}(?=[ \t]*=)'
+      scope: variable.other.proto
+    - match: '(?<!\w)[+-]?(?:0[xX][0-9A-Fa-f]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?!\w)'
+      scope: constant.numeric.proto
+    - match: '"'
+      scope: punctuation.definition.string.begin.proto
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.proto
+      push: single-string
+    - match: '[{}<>;=,.:()\[\]]'
+      scope: punctuation.separator.proto
+
+  comments:
+    - match: '//.*$'
+      scope: comment.line.double-slash.proto
+    - match: '/\*'
+      scope: comment.block.proto
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.proto
+    - match: '\*/'
+      pop: true
+
+  double-string:
+    - meta_scope: string.quoted.double.proto
+    - match: '"'
+      scope: punctuation.definition.string.end.proto
+      pop: true
+    - include: escapes
+    - match: '$'
+      pop: true
+
+  single-string:
+    - meta_scope: string.quoted.single.proto
+    - match: "'"
+      scope: punctuation.definition.string.end.proto
+      pop: true
+    - include: escapes
+    - match: '$'
+      pop: true
+
+  escapes:
+    - match: '\\.'
+      scope: constant.character.escape.proto
