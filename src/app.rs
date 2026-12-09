@@ -4294,6 +4294,8 @@ fn language_name(ext: &str) -> &'static str {
         "cs" => "C#",
         "swift" => "Swift",
         "kt" | "kts" => "Kotlin",
+        "vue" => "Vue",
+        "Dockerfile" | "dockerfile" | "Containerfile" | "containerfile" => "Dockerfile",
         "sql" => "SQL",
         _ => "Plain Text",
     }
@@ -4715,7 +4717,15 @@ pub(super) struct EditorOut {
 }
 
 /// The language key for a path: its extension, or the file name (Makefile, Dockerfile, …).
+/// `Dockerfile.dev` / `Containerfile.prod` count as Dockerfiles.
 fn language_of(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    if let Some(kind) = ["Dockerfile", "Containerfile"]
+        .into_iter()
+        .find(|k| name.starts_with(&format!("{k}.")))
+    {
+        return kind.to_string();
+    }
     path.extension()
         .or_else(|| path.file_name())
         .map(|e| e.to_string_lossy().into_owned())

@@ -1,0 +1,132 @@
+%YAML 1.2
+---
+# Dockerfile / Containerfile: instructions, parser directives, comments, --flags, $VAR / ${VAR:-default}, shell in RUN/CMD/ENTRYPOINT.
+name: Dockerfile
+file_extensions: [Dockerfile, dockerfile, Containerfile, containerfile]
+first_line_match: '^#\s*(syntax|escape|check)\s*='
+scope: source.dockerfile
+contexts:
+  main:
+    - match: '^\s*(#)\s*(syntax|escape|check)\s*(=)\s*(.*)$\n?'
+      scope: meta.directive.dockerfile
+      captures:
+        1: punctuation.definition.comment.dockerfile
+        2: keyword.control.directive.dockerfile
+        3: keyword.operator.assignment.dockerfile
+        4: string.unquoted.dockerfile
+    - match: '^\s*#.*$\n?'
+      scope: comment.line.number-sign.dockerfile
+    - match: '^\s*(?i:(FROM))\b'
+      captures:
+        1: keyword.other.special-method.dockerfile
+      push: from
+    - match: '^\s*(?i:(RUN|CMD|ENTRYPOINT|SHELL|HEALTHCHECK))\b'
+      captures:
+        1: keyword.other.special-method.dockerfile
+      push: shell-instruction
+    - match: '^\s*(?i:(ONBUILD))\b'
+      captures:
+        1: keyword.other.special-method.dockerfile
+    - match: '^\s*(?i:(ARG|ENV|LABEL|EXPOSE|VOLUME|WORKDIR|USER|COPY|ADD|STOPSIGNAL|MAINTAINER))\b'
+      captures:
+        1: keyword.other.special-method.dockerfile
+      push: arguments
+
+  continuation:
+    - match: '\\\s*$\n?'
+      scope: punctuation.separator.continuation.dockerfile
+      push: continued-line
+
+  continued-line:
+    # Comment lines inside a continued instruction are skipped by Docker.
+    - match: '^\s*#.*$\n?'
+      scope: comment.line.number-sign.dockerfile
+    - match: ''
+      pop: true
+
+  end-of-instruction:
+    - match: '$\n?'
+      pop: true
+
+  common:
+    - include: continuation
+    - match: '(--)([A-Za-z][A-Za-z0-9-]*)(=)?'
+      captures:
+        1: punctuation.definition.parameter.dockerfile
+        2: variable.parameter.dockerfile
+        3: keyword.operator.assignment.dockerfile
+    - include: variables
+    - match: '"'
+      scope: punctuation.definition.string.begin.dockerfile
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.dockerfile
+      push: single-string
+
+  variables:
+    - match: '(\$)\{'
+      scope: punctuation.definition.variable.begin.dockerfile
+      push: braced-variable
+    - match: '(\$)[A-Za-z_][A-Za-z0-9_]*'
+      scope: variable.other.dockerfile
+
+  braced-variable:
+    - meta_scope: variable.other.dockerfile
+    - match: '\}'
+      scope: punctuation.definition.variable.end.dockerfile
+      pop: true
+    - match: ':[-+?]'
+      scope: keyword.operator.dockerfile
+
+  from:
+    - include: end-of-instruction
+    - include: common
+    - match: '\b(?i:(AS))\b\s+([A-Za-z0-9_.-]+)'
+      captures:
+        1: keyword.other.dockerfile
+        2: entity.name.type.stage.dockerfile
+    - match: '[^\s:@$]+(?=[:@\s]|$)'
+      scope: support.type.image.dockerfile
+    - match: '[:@][^\s$]+'
+      scope: constant.other.tag.dockerfile
+
+  arguments:
+    - include: end-of-instruction
+    - include: common
+    - match: '\b[0-9]+(/(tcp|udp))?\b'
+      scope: constant.numeric.dockerfile
+    - match: '\b([A-Za-z_][A-Za-z0-9_.-]*)(=)'
+      captures:
+        1: variable.other.key.dockerfile
+        2: keyword.operator.assignment.dockerfile
+
+  shell-instruction:
+    - include: end-of-instruction
+    - match: '(--)([A-Za-z][A-Za-z0-9-]*)(=)?(\S*)'
+      captures:
+        1: punctuation.definition.parameter.dockerfile
+        2: variable.parameter.dockerfile
+        3: keyword.operator.assignment.dockerfile
+        4: string.unquoted.dockerfile
+    - match: '(?i:\b(CMD)\b)'
+      scope: keyword.other.special-method.dockerfile
+    # The rest of the instruction (including `\` continued lines) is shell code.
+    - match: '(?=\S)'
+      embed: scope:source.shell.bash
+      embed_scope: source.shell.embedded.dockerfile
+      escape: '(?<!\\)(?=\n)|(?<![\\\n])$'
+
+  double-string:
+    - meta_scope: string.quoted.double.dockerfile
+    - match: '"'
+      scope: punctuation.definition.string.end.dockerfile
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.dockerfile
+    - include: variables
+
+  single-string:
+    - meta_scope: string.quoted.single.dockerfile
+    - match: "'"
+      scope: punctuation.definition.string.end.dockerfile
+      pop: true

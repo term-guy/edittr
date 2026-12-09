@@ -1,0 +1,16 @@
+%YAML 1.2
+---
+# Vue single-file components: HTML (with the <script> / <style> blocks it embeds) plus {{ expression }} interpolation.
+name: Vue
+file_extensions: [vue]
+scope: text.html.vue
+contexts:
+  main:
+    - match: '\{\{'
+      scope: punctuation.section.interpolation.begin.vue
+      embed: scope:source.js
+      embed_scope: meta.interpolation.vue source.js.embedded.vue
+      escape: '\}\}'
+      escape_captures:
+        0: punctuation.section.interpolation.end.vue
+    - include: scope:text.html.basic

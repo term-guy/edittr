@@ -31,11 +31,15 @@ fn assets() -> &'static Assets {
     })
 }
 
-/// Grammars the bundled set lacks: config files (INI, .env, TOML).
-const EXTRA_SYNTAXES: [&str; 3] = [
+/// Grammars the bundled set lacks: config files (INI, .env, TOML), Kotlin, Swift, Dockerfile and Vue.
+const EXTRA_SYNTAXES: [&str; 7] = [
     include_str!("../assets/syntaxes/INI.sublime-syntax"),
     include_str!("../assets/syntaxes/Dotenv.sublime-syntax"),
     include_str!("../assets/syntaxes/TOML.sublime-syntax"),
+    include_str!("../assets/syntaxes/Kotlin.sublime-syntax"),
+    include_str!("../assets/syntaxes/Swift.sublime-syntax"),
+    include_str!("../assets/syntaxes/Dockerfile.sublime-syntax"),
+    include_str!("../assets/syntaxes/Vue.sublime-syntax"),
 ];
 
 fn syntaxes() -> SyntaxSet {
@@ -964,5 +968,87 @@ mod tests {
         assert!(has(&env, "${HOME}", Part::Variable), "{env:?}");
         let toml = parts("toml", "version = \"1.2\"  # x");
         assert!(has(&toml, "version", Part::Keyword) && has(&toml, "# x", Part::Comment), "{toml:?}");
+    }
+
+    #[test]
+    fn kotlin_swift_dockerfile_vue_grammars() {
+        for (lang, name) in [
+            ("kt", "Kotlin"),
+            ("kts", "Kotlin"),
+            ("swift", "Swift"),
+            ("Dockerfile", "Dockerfile"),
+            ("dockerfile", "Dockerfile"),
+            ("Containerfile", "Dockerfile"),
+            ("vue", "Vue"),
+        ] {
+            assert_eq!(syntax(lang).map(|s| s.name.as_str()), Some(name), "{lang}");
+        }
+        let highlighter = Highlighter::new(theme(true));
+        // Highlights `text` line by line (keeping the parser state) and returns (text, part) of every span.
+        let parts = |lang: &str, text: &str| {
+            let syntax = syntax(lang).unwrap();
+            let mut state = (ParseState::new(syntax), HighlightState::new(&highlighter, ScopeStack::new()));
+            let mut out = Vec::new();
+            for line in text.split_inclusive('\n') {
+                let (spans, _) = highlight_line(line, &mut state, &highlighter, false, Color32::WHITE, &mut ScopeCache::new());
+                out.extend(
+                    spans
+                        .into_iter()
+                        .map(|s| (line[s.range.start.min(line.len())..s.range.end.min(line.len())].to_string(), s.part)),
+                );
+            }
+            out
+        };
+        let has = |spans: &[(String, Part)], text: &str, part: Part| spans.iter().any(|(t, p)| t.trim() == text && *p == part);
+
+        let kt = parts(
+            "kt",
+            "package a.b\n/* outer /* inner */ still */\nclass Box<T>(val x: Int) {\n    fun get(): String = \"v=${x + 1} $x\"\n}\nval n = 0x1F\n",
+        );
+        assert!(has(&kt, "Box", Part::Type) && has(&kt, "get", Part::Function), "{kt:?}");
+        assert!(has(&kt, "still */", Part::Comment) && has(&kt, "fun", Part::Keyword), "{kt:?}");
+        assert!(
+            has(&kt, "v=", Part::String) && has(&kt, "1", Part::Number) && has(&kt, "0x1F", Part::Number),
+            "{kt:?}"
+        );
+        assert!(!has(&kt, "x", Part::String), "template expressions aren't string: {kt:?}");
+
+        let swift = parts(
+            "swift",
+            "import UIKit\nstruct Point { let x: Double }\nfunc show(_ p: Point) -> String {\n    return \"x = \\(p.x)\" // done\n}\n",
+        );
+        assert!(has(&swift, "Point", Part::Type) && has(&swift, "show", Part::Function), "{swift:?}");
+        assert!(
+            has(&swift, "return", Part::Keyword) && has(&swift, "// done", Part::Comment),
+            "{swift:?}"
+        );
+        assert!(has(&swift, "x =", Part::String) && !has(&swift, "p", Part::String), "{swift:?}");
+
+        let docker = parts(
+            "Dockerfile",
+            "# syntax=docker/dockerfile:1\nFROM rust:1.80 AS build\nARG MODE=release\nRUN cargo build --$MODE \\\n    && echo \"done\"\nCOPY --from=build /app /app\n# comment\nCMD [\"/app\"]\n",
+        );
+        assert!(
+            has(&docker, "FROM", Part::Keyword) && has(&docker, "RUN", Part::Keyword),
+            "{docker:?}"
+        );
+        assert!(
+            has(&docker, "COPY", Part::Keyword) && has(&docker, "CMD", Part::Keyword),
+            "{docker:?}"
+        );
+        assert!(
+            has(&docker, "build", Part::Type) && has(&docker, "# comment", Part::Comment),
+            "{docker:?}"
+        );
+        assert!(
+            has(&docker, "\"done\"", Part::String) || has(&docker, "done", Part::String),
+            "{docker:?}"
+        );
+
+        let vue = parts(
+            "vue",
+            "<template>\n  <p>{{ count + 1 }}</p>\n</template>\n<script>\nexport default { data() { return { count: 0 } } }\n</script>\n",
+        );
+        assert!(has(&vue, "1", Part::Number) && has(&vue, "export", Part::Keyword), "{vue:?}");
     }
 }

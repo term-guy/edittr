@@ -2488,7 +2488,7 @@ pub fn comment_token(ext: &str) -> Option<&'static str> {
         "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "go" | "java"
         | "cs" | "swift" | "kt" | "kts" | "scala" | "dart" | "zig" | "php" | "jsonc" | "proto" | "glsl" | "wgsl" => "//",
         "py" | "pyi" | "sh" | "bash" | "zsh" | "fish" | "rb" | "toml" | "yaml" | "yml" | "pl" | "r" | "cmake" | "mk" | "conf" | "ini"
-        | "dockerfile" | "nix" | "ex" | "exs" | "jl" | "ps1" => "#",
+        | "dockerfile" | "Dockerfile" | "Containerfile" | "containerfile" | "nix" | "ex" | "exs" | "jl" | "ps1" => "#",
         "lua" | "sql" | "hs" | "elm" | "ada" => "--",
         "lisp" | "clj" | "el" | "scm" => ";",
         "tex" | "erl" => "%",

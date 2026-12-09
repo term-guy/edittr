@@ -1,0 +1,155 @@
+%YAML 1.2
+---
+# Swift: keywords, declarations, attributes, #directives, nested block comments, interpolated (\(...)), multi-line and raw strings.
+name: Swift
+file_extensions: [swift, swiftinterface]
+scope: source.swift
+contexts:
+  main:
+    - include: code
+
+  code:
+    - include: comments
+    - match: '#+"""'
+      scope: punctuation.definition.string.begin.swift
+      push: raw-multiline-string
+    - match: '"""'
+      scope: punctuation.definition.string.begin.swift
+      push: multiline-string
+    - match: '#+"'
+      scope: punctuation.definition.string.begin.swift
+      push: raw-string
+    - match: '"'
+      scope: punctuation.definition.string.begin.swift
+      push: string
+    - match: '(@)([A-Za-z_][A-Za-z0-9_]*)'
+      scope: meta.attribute.swift
+      captures:
+        1: punctuation.definition.attribute.swift
+        2: variable.annotation.swift
+    - match: '#(if|elseif|else|endif|sourceLocation|warning|error|available|unavailable|selector|keyPath|file|fileID|filePath|line|column|function|dsohandle|colorLiteral|imageLiteral|fileLiteral|externalMacro|Preview)\b'
+      scope: keyword.control.preprocessor.swift
+    - match: '#[A-Za-z_][A-Za-z0-9_]*'
+      scope: support.function.macro.swift
+    - match: '\b(import)\b'
+      scope: keyword.control.import.swift
+      push: module-name
+    - match: '\b(class|struct|enum|protocol|extension|actor|typealias|associatedtype|macro)(\s+)([A-Za-z_][A-Za-z0-9_]*|`[^`]+`)'
+      captures:
+        1: storage.type.swift
+        3: entity.name.type.swift
+    - match: '\b(func)(\s+)([A-Za-z_][A-Za-z0-9_]*|`[^`]+`|[-+*/%=!<>&|^~?.]+)'
+      captures:
+        1: storage.type.function.swift
+        3: entity.name.function.swift
+    - match: '\b(init|deinit|subscript)\b'
+      scope: storage.type.function.swift
+    - match: '\b(if|else|guard|switch|case|default|for|in|while|repeat|do|return|break|continue|fallthrough|throw|throws|rethrows|try|catch|defer|where|await|async|yield|discard|consume|then)\b'
+      scope: keyword.control.swift
+    - match: '\b(let|var|func|class|struct|enum|protocol|extension|actor|static|final|private|fileprivate|internal|public|open|package|override|mutating|nonmutating|lazy|weak|unowned|optional|required|convenience|dynamic|indirect|inout|some|any|borrowing|consuming|nonisolated|isolated|get|set|willSet|didSet|operator|prefix|postfix|infix|precedencegroup|associativity)\b'
+      scope: storage.modifier.swift
+    - match: '\b(is|as)\b[?!]?'
+      scope: keyword.operator.swift
+    - match: '\b(true|false|nil)\b'
+      scope: constant.language.swift
+    - match: '\b(self|Self|super)\b'
+      scope: variable.language.swift
+    - match: '\$[0-9]+\b'
+      scope: variable.language.swift
+    - match: '\b(0[xX][0-9a-fA-F_]+(\.[0-9a-fA-F_]+)?([pP][+-]?[0-9_]+)?|0[oO][0-7_]+|0[bB][01_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9_]+)?)\b'
+      scope: constant.numeric.swift
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: support.class.swift
+    - match: '\b([a-z_][A-Za-z0-9_]*)\s*(?=\()'
+      captures:
+        1: variable.function.swift
+    - match: '\{'
+      scope: punctuation.section.block.begin.swift
+      push: block
+    - match: '\('
+      scope: punctuation.section.group.begin.swift
+      push: group
+    - match: '(\?\?|\.\.\.|\.\.<|->|[-+*/%=!<>&|^~]+)'
+      scope: keyword.operator.swift
+    - match: '[;,.:\[\]?]'
+      scope: punctuation.separator.swift
+
+  block:
+    - match: '\}'
+      scope: punctuation.section.block.end.swift
+      pop: true
+    - include: code
+
+  group:
+    - match: '\)'
+      scope: punctuation.section.group.end.swift
+      pop: true
+    - include: code
+
+  module-name:
+    - match: '\b(class|struct|enum|protocol|func|var|let|typealias)\b'
+      scope: storage.type.swift
+    - match: '(?=$|;)'
+      pop: true
+    - match: '[A-Za-z_][A-Za-z0-9_]*'
+      scope: entity.name.namespace.swift
+
+  comments:
+    - match: '/\*'
+      scope: punctuation.definition.comment.swift
+      push: block-comment
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.swift
+
+  block-comment:
+    - meta_scope: comment.block.swift
+    - match: '/\*'
+      push: block-comment
+    - match: '\*/'
+      pop: true
+
+  escapes:
+    - match: '\\(u\{[0-9a-fA-F]{1,8}\}|[0\\tnr"''])'
+      scope: constant.character.escape.swift
+    - match: '\\\('
+      scope: punctuation.section.interpolation.begin.swift
+      push: interpolation
+
+  string:
+    - meta_scope: string.quoted.double.swift
+    - match: '"'
+      scope: punctuation.definition.string.end.swift
+      pop: true
+    - include: escapes
+    - match: '$\n?'
+      scope: invalid.illegal.unterminated-string.swift
+      pop: true
+
+  multiline-string:
+    - meta_scope: string.quoted.triple.swift
+    - match: '"""'
+      scope: punctuation.definition.string.end.swift
+      pop: true
+    - include: escapes
+
+  raw-string:
+    - meta_scope: string.quoted.double.raw.swift
+    - match: '"#+'
+      scope: punctuation.definition.string.end.swift
+      pop: true
+    - match: '$\n?'
+      pop: true
+
+  raw-multiline-string:
+    - meta_scope: string.quoted.triple.raw.swift
+    - match: '"""#+'
+      scope: punctuation.definition.string.end.swift
+      pop: true
+
+  interpolation:
+    - clear_scopes: 1
+    - meta_scope: meta.interpolation.swift
+    - match: '\)'
+      scope: punctuation.section.interpolation.end.swift
+      pop: true
+    - include: code

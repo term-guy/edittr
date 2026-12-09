@@ -1,0 +1,132 @@
+%YAML 1.2
+---
+# Kotlin: keywords, declarations, annotations, nested block comments, string templates ($x, ${...}), raw strings.
+name: Kotlin
+file_extensions: [kt, kts]
+scope: source.kotlin
+contexts:
+  main:
+    - include: code
+
+  code:
+    - include: comments
+    - match: '"""'
+      scope: punctuation.definition.string.begin.kotlin
+      push: raw-string
+    - match: '"'
+      scope: punctuation.definition.string.begin.kotlin
+      push: string
+    - match: '''(\\(u[0-9a-fA-F]{4}|.)|[^\\''])'''
+      scope: string.quoted.single.kotlin
+    - match: '(@)([A-Za-z_][A-Za-z0-9_]*(:[A-Za-z_][A-Za-z0-9_]*)?)'
+      scope: meta.annotation.kotlin
+      captures:
+        1: punctuation.definition.annotation.kotlin
+        2: variable.annotation.kotlin
+    - match: '\b(package|import)\b'
+      scope: keyword.control.import.kotlin
+      push: qualified-name
+    - match: '\b(class|interface|object|typealias)(\s+)([A-Za-z_][A-Za-z0-9_]*|`[^`]+`)'
+      captures:
+        1: storage.type.kotlin
+        3: entity.name.type.kotlin
+    - match: '\b(fun)\b(\s*<[^>]*>)?(\s*(?:[A-Za-z_][A-Za-z0-9_<>?,. ]*\.)?)([A-Za-z_][A-Za-z0-9_]*|`[^`]+`)?'
+      captures:
+        1: storage.type.function.kotlin
+        4: entity.name.function.kotlin
+    - match: '\b(if|else|when|for|while|do|return|break|continue|throw|try|catch|finally)\b'
+      scope: keyword.control.kotlin
+    - match: '\b(val|var|enum|annotation|data|sealed|inner|open|abstract|override|private|protected|public|internal|final|const|lateinit|inline|noinline|crossinline|reified|suspend|tailrec|operator|infix|external|vararg|companion|expect|actual|value|init|constructor|by|where|get|set|field|out|dynamic)\b'
+      scope: storage.modifier.kotlin
+    - match: '\b(in|is|as)\b(\?)?|!is\b|!in\b'
+      scope: keyword.operator.kotlin
+    - match: '\b(true|false|null)\b'
+      scope: constant.language.kotlin
+    - match: '\b(this|super|it)\b(@[A-Za-z_][A-Za-z0-9_]*)?'
+      scope: variable.language.kotlin
+    - match: '\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(\.[0-9][0-9_]*)?([eE][+-]?[0-9_]+)?)([fFL]|[uU]L?)?\b'
+      scope: constant.numeric.kotlin
+    - match: '\b[A-Z][A-Z0-9_]+\b'
+      scope: variable.other.constant.kotlin
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: support.class.kotlin
+    - match: '\b([a-z_][A-Za-z0-9_]*)\s*(?=\(|\{)'
+      captures:
+        1: variable.function.kotlin
+    - match: '\{'
+      scope: punctuation.section.block.begin.kotlin
+      push: block
+    - match: '(\?\.|\?:|!!|::|->|\.\.<?|[-+*/%=!<>&|]=?|=)'
+      scope: keyword.operator.kotlin
+    - match: '[;,.:()\[\]?]'
+      scope: punctuation.separator.kotlin
+
+  block:
+    - match: '\}'
+      scope: punctuation.section.block.end.kotlin
+      pop: true
+    - include: code
+
+  qualified-name:
+    - match: '\b(as)\b'
+      scope: keyword.operator.kotlin
+    - match: '(?=$|;)'
+      pop: true
+    - match: '[A-Za-z_][A-Za-z0-9_]*|\*'
+      scope: entity.name.namespace.kotlin
+
+  comments:
+    - match: '/\*'
+      scope: punctuation.definition.comment.kotlin
+      push: block-comment
+    - match: '//.*$\n?'
+      scope: comment.line.double-slash.kotlin
+
+  block-comment:
+    - meta_scope: comment.block.kotlin
+    - match: '/\*'
+      push: block-comment
+    - match: '\*/'
+      pop: true
+
+  string:
+    - meta_scope: string.quoted.double.kotlin
+    - match: '"'
+      scope: punctuation.definition.string.end.kotlin
+      pop: true
+    - match: '\\(u[0-9a-fA-F]{4}|.)'
+      scope: constant.character.escape.kotlin
+    - include: templates
+    - match: '$\n?'
+      scope: invalid.illegal.unterminated-string.kotlin
+      pop: true
+
+  raw-string:
+    - meta_scope: string.quoted.triple.kotlin
+    - match: '"""(?!")'
+      scope: punctuation.definition.string.end.kotlin
+      pop: true
+    - include: templates
+
+  templates:
+    - match: '\$(?=[A-Za-z_])'
+      scope: punctuation.definition.template-expression.kotlin
+      push: simple-template
+    - match: '\$\{'
+      scope: punctuation.definition.template-expression.begin.kotlin
+      push: template
+
+  simple-template:
+    - clear_scopes: 1
+    - meta_scope: meta.template.expression.kotlin
+    - match: '[A-Za-z_][A-Za-z0-9_]*'
+      scope: variable.other.kotlin
+      pop: true
+
+  template:
+    - clear_scopes: 1
+    - meta_scope: meta.template.expression.kotlin
+    - match: '\}'
+      scope: punctuation.definition.template-expression.end.kotlin
+      pop: true
+    - include: code
