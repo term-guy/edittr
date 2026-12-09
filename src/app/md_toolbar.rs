@@ -435,8 +435,8 @@ mod tests {
         let dir = std::env::temp_dir();
         app.add_file_tab(&dir.join("note.md"), "a word".into(), false, Encoding::default());
         app.add_file_tab(&dir.join("main.rs"), "a word".into(), false, Encoding::default());
-        for i in 0..2 {
-            if let Tab::File(doc) = &mut app.tabs[i] {
+        for tab in app.tabs.iter_mut().take(2) {
+            if let Tab::File(doc) = tab {
                 doc.ed.select(2..6);
             }
         }
