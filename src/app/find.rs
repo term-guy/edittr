@@ -61,6 +61,7 @@ impl App {
                 view.focus_find = true;
                 return;
             }
+            Some(Tab::Hex(view)) => return view.open_find(),
             _ => {}
         }
         // The split editor has its own find bar, for its own view of the file.

@@ -286,6 +286,164 @@ impl Pair {
     }
 }
 
+/// What the hex view's find looks for: bytes (`None` = any byte, typed `??`), optionally ignoring ASCII case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pattern {
+    bytes: Vec<Option<u8>>,
+    fold_case: bool,
+}
+
+/// At most this many matches are listed (8 MB of offsets); the count says "or more".
+pub(crate) const MAX_MATCHES: usize = 1_000_000;
+
+impl Pattern {
+    /// Hex bytes, with or without spaces between them: `DE AD BE EF`, `DEADBEEF`, `de ad beef`,
+    /// `0xDE, 0xAD`; `??` matches any byte.
+    pub(crate) fn hex(text: &str) -> Result<Self, String> {
+        let mut digits = String::new();
+        for token in text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
+            let token = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token);
+            if let Some(bad) = token.chars().find(|c| !c.is_ascii_hexdigit() && *c != '?') {
+                return Err(format!("'{bad}' is not a hex digit"));
+            }
+            if token.len() % 2 != 0 {
+                return Err(format!("Odd number of hex digits in '{token}'"));
+            }
+            digits.push_str(token);
+        }
+        let bytes = digits
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| match pair {
+                b"??" => Ok(None),
+                _ if pair.contains(&b'?') => Err("Use ?? for any byte".to_string()),
+                _ => Ok(Some(
+                    u8::from_str_radix(std::str::from_utf8(pair).unwrap_or_default(), 16).unwrap_or_default(),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { bytes, fold_case: false })
+    }
+
+    /// The UTF-8 bytes of `text`.
+    pub(crate) fn text(text: &str, case_sensitive: bool) -> Self {
+        Self {
+            bytes: text.bytes().map(Some).collect(),
+            fold_case: !case_sensitive,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn matches_at(&self, haystack: &[u8]) -> bool {
+        self.bytes.iter().zip(haystack).all(|(want, &have)| match want {
+            None => true,
+            Some(want) if self.fold_case => want.eq_ignore_ascii_case(&have),
+            Some(want) => *want == have,
+        })
+    }
+
+    /// Start indexes of matches in `haystack` that begin before `limit`.
+    fn find_in(&self, haystack: &[u8], limit: usize, mut found: impl FnMut(usize) -> bool) {
+        let len = self.len();
+        if len == 0 || haystack.len() < len {
+            return;
+        }
+        let last = (haystack.len() - len + 1).min(limit);
+        if !self.fold_case && self.bytes.iter().all(Option::is_some) {
+            let needle: Vec<u8> = self.bytes.iter().flatten().copied().collect();
+            let finder = memchr::memmem::Finder::new(&needle);
+            let mut from = 0;
+            while let Some(i) = finder.find(&haystack[from..]).map(|i| from + i) {
+                if i >= last || !found(i) {
+                    return;
+                }
+                from = i + 1;
+            }
+            return;
+        }
+        // Skip ahead to candidates for the first fixed byte (both cases when folding).
+        let Some((k, first)) = self.bytes.iter().enumerate().find_map(|(k, b)| b.map(|b| (k, b))) else {
+            for i in 0..last {
+                if !found(i) {
+                    return;
+                }
+            }
+            return;
+        };
+        let (lower, upper) = if self.fold_case {
+            (first.to_ascii_lowercase(), first.to_ascii_uppercase())
+        } else {
+            (first, first)
+        };
+        let window = &haystack[k..(last + k).min(haystack.len())];
+        for j in memchr::memchr2_iter(lower, upper, window) {
+            if self.matches_at(&haystack[j..]) && !found(j) {
+                return;
+            }
+        }
+    }
+}
+
+/// Matches of a hex-view find, in offset order.
+#[derive(Default)]
+pub(crate) struct Matches {
+    pub offsets: Vec<u64>,
+    /// Stopped at [`MAX_MATCHES`].
+    pub truncated: bool,
+}
+
+impl Source {
+    /// Every offset where `pattern` matches (overlapping ones too), read a chunk at a time;
+    /// `keep` filters offsets (a firmware image skips the gaps between its blocks).
+    pub(crate) fn find_all(
+        &self,
+        pattern: &Pattern,
+        keep: impl Fn(u64) -> bool,
+        cancel: &AtomicBool,
+        progress: &AtomicU64,
+    ) -> io::Result<Matches> {
+        let mut matches = Matches::default();
+        let len = pattern.len() as u64;
+        if len == 0 || len > self.size {
+            return Ok(matches);
+        }
+        let mut buf = Vec::new();
+        let mut start = 0;
+        while start + len <= self.size {
+            if cancel.load(Relaxed) {
+                break;
+            }
+            // Overlap by len - 1 bytes so a match across the chunk boundary is found once.
+            let end = start.saturating_add(CHUNK as u64 + len - 1).min(self.size);
+            self.read_into(start..end, &mut buf)?;
+            pattern.find_in(&buf, CHUNK, |i| {
+                let offset = start + i as u64;
+                if keep(offset) {
+                    matches.offsets.push(offset);
+                    if matches.offsets.len() >= MAX_MATCHES {
+                        matches.truncated = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            if matches.truncated {
+                break;
+            }
+            start += CHUNK as u64;
+            progress.store(start.min(self.size), Relaxed);
+        }
+        Ok(matches)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SeekDiff {
     Initial,
@@ -362,5 +520,77 @@ mod tests {
         for invalid in ["", "0x", "0xno", "-1", "+4", "18446744073709551616"] {
             assert_eq!(parse_offset(invalid), None);
         }
+    }
+
+    #[test]
+    fn parses_hex_patterns_with_or_without_spaces() {
+        let bytes = |p: Pattern| p.bytes;
+        let want = vec![Some(0xde), Some(0xad), Some(0xbe), Some(0xef)];
+        for text in [
+            "DE AD BE EF",
+            "DEADBEEF",
+            "de ad beef",
+            " deadbe ef ",
+            "0xDE, 0xAD, 0xBE, 0xEF",
+            "0xDEADBEEF",
+        ] {
+            assert_eq!(bytes(Pattern::hex(text).unwrap()), want, "{text:?}");
+        }
+        assert_eq!(bytes(Pattern::hex("01 ?? 03").unwrap()), [Some(1), None, Some(3)]);
+        assert_eq!(Pattern::hex("ABC").unwrap_err(), "Odd number of hex digits in 'ABC'");
+        assert!(Pattern::hex("A B").is_err() && Pattern::hex("DE A").is_err());
+        assert!(Pattern::hex("GG").unwrap_err().contains("'G'"));
+        assert!(Pattern::hex("1?").is_err());
+        assert!(Pattern::hex("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_across_chunk_boundaries_with_wildcards_and_case() {
+        let mut data = vec![0u8; CHUNK * 3 + 10];
+        let at = [5, CHUNK - 2, CHUNK * 2 - 1, CHUNK * 3 + 6];
+        for &i in &at {
+            data[i..i + 4].copy_from_slice(b"Ab\x00Z");
+        }
+        let source = Source::fixture(&data).unwrap();
+        let (cancel, progress) = (AtomicBool::new(false), AtomicU64::new(0));
+        let find = |p: &Pattern| source.find_all(p, |_| true, &cancel, &progress).unwrap().offsets;
+        let want: Vec<u64> = at.iter().map(|&i| i as u64).collect();
+        assert_eq!(find(&Pattern::hex("41 62 00 5A").unwrap()), want);
+        assert_eq!(find(&Pattern::hex("41??005a").unwrap()), want);
+        assert_eq!(find(&Pattern::text("Ab", true)), want);
+        assert_eq!(find(&Pattern::text("aB", false)), want);
+        assert!(find(&Pattern::text("aB", true)).is_empty());
+        assert_eq!(find(&Pattern::hex("?? 62").unwrap()), want);
+        // Overlapping matches are all listed; `keep` filters.
+        let zeros = Source::fixture(&[0; 5]).unwrap();
+        assert_eq!(
+            zeros
+                .find_all(&Pattern::hex("0000").unwrap(), |_| true, &cancel, &progress)
+                .unwrap()
+                .offsets,
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            zeros
+                .find_all(&Pattern::hex("0000").unwrap(), |o| o % 2 == 0, &cancel, &progress)
+                .unwrap()
+                .offsets,
+            [0, 2]
+        );
+        assert!(
+            zeros
+                .find_all(&Pattern::hex("00").unwrap(), |_| true, &cancel, &progress)
+                .unwrap()
+                .offsets
+                .len()
+                == 5
+        );
+        assert!(
+            zeros
+                .find_all(&Pattern::hex("00 00 00 00 00 00").unwrap(), |_| true, &cancel, &progress)
+                .unwrap()
+                .offsets
+                .is_empty()
+        );
     }
 }

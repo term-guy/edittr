@@ -1,6 +1,6 @@
 use super::*;
-use crate::hex::{self, Pair, ROW_BYTES, Source, Summary};
-use std::{fmt::Write as _, io, ops::Range};
+use crate::hex::{self, Matches, Pair, Pattern, ROW_BYTES, Source, Summary};
+use std::{fmt::Write as _, io, ops::Range, sync::atomic::AtomicU64};
 
 const ROW_SIZE: u64 = ROW_BYTES as u64;
 // A page keeps egui's f32 scroll coordinates precise even for multi-gigabyte files.
@@ -45,11 +45,59 @@ pub(super) struct Viewer {
     dragging: bool,
     /// A decoded firmware image (Intel HEX / S-record): addresses of the laid-out bytes.
     map: Option<Arc<crate::firmware::Map>>,
+    find: HexFind,
+}
+
+/// Ctrl+F in a hex view: hex bytes (spaced or not, `??` = any byte) or text, found on a worker.
+#[derive(Default)]
+struct HexFind {
+    open: bool,
+    focus: bool,
+    query: String,
+    /// Text instead of hex bytes.
+    text: bool,
+    case_sensitive: bool,
+    /// Search the right side of a comparison.
+    right: bool,
+    /// What `matches` (or the running search) were found for.
+    searched: Option<(Pattern, bool)>,
+    matches: Option<Matches>,
+    error: Option<String>,
+    rx: Option<Receiver<io::Result<Matches>>>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    /// Go to the first match after the cursor when the results arrive.
+    reveal: bool,
+    /// The field had focus last frame (egui drops focus on Escape before the bar sees the key).
+    had_focus: bool,
+}
+
+impl HexFind {
+    fn pattern(&self) -> Result<Pattern, String> {
+        if self.text {
+            Ok(Pattern::text(&self.query, self.case_sensitive))
+        } else {
+            Pattern::hex(&self.query)
+        }
+    }
+
+    /// The match covering `offset` on `side` (all matches have the pattern's length).
+    fn covers(&self, offset: u64, side: bool) -> bool {
+        let (Some((pattern, right)), Some(matches)) = (&self.searched, &self.matches) else {
+            return false;
+        };
+        if *right != side || self.rx.is_some() {
+            return false;
+        }
+        let i = matches.offsets.partition_point(|&o| o <= offset);
+        i > 0 && offset < matches.offsets[i - 1] + pattern.len() as u64
+    }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.find.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -136,6 +184,7 @@ impl Viewer {
             selection: None,
             dragging: false,
             map: None,
+            find: HexFind::default(),
         }
     }
 
@@ -191,6 +240,201 @@ impl Viewer {
             Some(Ok(text)) => ctx.copy_text(text),
             Some(Err(err)) => self.error = Some(err.to_string()),
             None => {}
+        }
+        match receive(&mut self.find.rx) {
+            Some(Ok(matches)) => {
+                self.find.matches = Some(matches);
+                if std::mem::take(&mut self.find.reveal) {
+                    self.step_match(false, true);
+                }
+            }
+            Some(Err(err)) => self.find.error = Some(err.to_string()),
+            None => {}
+        }
+    }
+
+    /// Ctrl+F: open the find bar, seeded with the selected bytes when they're loaded (up to 64).
+    pub(super) fn open_find(&mut self) {
+        self.find.open = true;
+        self.find.focus = true;
+        if let Some((a, b, right)) = self.selection
+            && a.abs_diff(b) < 64
+            && let Some(window) = &self.window
+        {
+            let bytes = if right { &window.right } else { &window.left };
+            let start = window.rows.start * ROW_SIZE;
+            let (lo, hi) = (a.min(b), a.max(b));
+            if lo >= start
+                && let Some(bytes) = bytes.get((lo - start) as usize..=(hi - start) as usize)
+            {
+                self.find.query = hex::hex_string(bytes);
+                self.find.text = false;
+                self.find.right = right;
+            }
+        }
+    }
+
+    /// Search again when the query, mode or side changed (cancelling a running search).
+    fn refresh_find(&mut self, ctx: &egui::Context) {
+        let pattern = match self.find.pattern() {
+            Ok(pattern) => pattern,
+            Err(err) => {
+                self.find.cancel.store(true, Ordering::Relaxed);
+                (self.find.rx, self.find.matches, self.find.searched) = (None, None, None);
+                self.find.error = Some(err);
+                return;
+            }
+        };
+        let right = self.find.right && self.comparing();
+        if self.find.searched.as_ref() == Some(&(pattern.clone(), right)) {
+            return;
+        }
+        self.find.cancel.store(true, Ordering::Relaxed);
+        self.find.error = None;
+        self.find.matches = None;
+        self.find.rx = None;
+        self.find.searched = Some((pattern.clone(), right));
+        if pattern.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        (self.find.cancel, self.find.progress) = (cancel.clone(), progress.clone());
+        self.find.reveal = true;
+        let source = if right { &self.pair.right } else { &self.pair.left }.clone();
+        let map = self.map.clone();
+        let len = pattern.len() as u64;
+        self.find.rx = Some(background(ctx, move || {
+            // A firmware image's gaps between blocks are padding, not data.
+            let keep = |offset: u64| map.as_ref().is_none_or(|map| (offset..offset + len).all(|o| map.present(o)));
+            source.find_all(&pattern, keep, &cancel, &progress)
+        }));
+    }
+
+    /// Select the next (or previous) match from the cursor, wrapping around. `at_cursor`
+    /// accepts a match starting at the cursor (the first reveal).
+    fn step_match(&mut self, backwards: bool, at_cursor: bool) {
+        let (Some(matches), Some((pattern, right))) = (&self.find.matches, &self.find.searched) else {
+            return;
+        };
+        let offsets = &matches.offsets;
+        if offsets.is_empty() {
+            return;
+        }
+        let from = self.cursor.unwrap_or(self.top.saturating_mul(ROW_SIZE));
+        let i = if backwards {
+            offsets.partition_point(|&o| o < from).checked_sub(1).unwrap_or(offsets.len() - 1)
+        } else {
+            let i = offsets.partition_point(|&o| if at_cursor { o < from } else { o <= from });
+            if i == offsets.len() { 0 } else { i }
+        };
+        let (offset, last, right) = (offsets[i], offsets[i] + pattern.len() as u64 - 1, *right);
+        self.go_to(offset);
+        self.selection = Some((offset, last, right));
+    }
+
+    /// The match number (1-based) at the cursor, if the cursor is on a match start.
+    fn current_match(&self) -> Option<usize> {
+        let offsets = &self.find.matches.as_ref()?.offsets;
+        let cursor = self.cursor?;
+        offsets.binary_search(&cursor).ok().map(|i| i + 1)
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let id = ui.make_persistent_id(("hex-find", &self.path, &self.title));
+        let focused = ui.memory(|m| m.has_focus(id));
+        let (mut step, mut close) = (None, false);
+        ui.input_mut(|i| {
+            if i.consume_key(Modifiers::SHIFT, Key::F3) || (focused && i.consume_key(Modifiers::SHIFT, Key::Enter)) {
+                step = Some(true);
+            } else if i.consume_key(Modifiers::NONE, Key::F3) || (focused && i.consume_key(Modifiers::NONE, Key::Enter)) {
+                step = Some(false);
+            }
+            close = (focused || self.find.had_focus) && i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let hint = if self.find.text {
+                "Find text"
+            } else {
+                "Find hex: DE AD BE EF or DEADBEEF (?? = any byte)"
+            };
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.find.query)
+                    .id(id)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(300.0)
+                    .hint_text(hint),
+            );
+            if std::mem::take(&mut self.find.focus) {
+                field.request_focus();
+            }
+            self.find.had_focus = field.has_focus();
+            if ui
+                .selectable_label(!self.find.text, "Hex")
+                .on_hover_text("Find bytes written in hex, with or without spaces")
+                .clicked()
+            {
+                self.find.text = false;
+            }
+            if ui
+                .selectable_label(self.find.text, "Text")
+                .on_hover_text("Find text (UTF-8)")
+                .clicked()
+            {
+                self.find.text = true;
+            }
+            if self.find.text {
+                toggle(ui, &mut self.find.case_sensitive, "Aa", "Match case");
+            }
+            if let Some((left, right)) = &self.labels {
+                ui.separator();
+                ui.selectable_value(&mut self.find.right, false, left.as_str())
+                    .on_hover_text("Find in the left file");
+                ui.selectable_value(&mut self.find.right, true, right.as_str())
+                    .on_hover_text("Find in the right file");
+            }
+            self.refresh_find(ui.ctx());
+            let ready = self.find.matches.as_ref().is_some_and(|m| !m.offsets.is_empty());
+            for (back, icon, tip) in [
+                (true, ic::ARROW_UP, "Previous match (Shift+Enter / Shift+F3)"),
+                (false, ic::ARROW_DOWN, "Next match (Enter / F3)"),
+            ] {
+                if ui.add_enabled(ready, egui::Button::new(icon).small()).on_hover_text(tip).clicked() {
+                    step = Some(back);
+                }
+            }
+            if let Some(err) = &self.find.error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            } else if self.find.rx.is_some() {
+                let done = self.find.progress.load(Ordering::Relaxed) as f64;
+                let size = if self.find.right {
+                    self.pair.right.size
+                } else {
+                    self.pair.left.size
+                }
+                .max(1) as f64;
+                ui.weak(format!("Finding… {:.0}%", done / size * 100.0));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            } else if let Some(matches) = &self.find.matches {
+                let more = if matches.truncated { "+" } else { "" };
+                match (matches.offsets.len(), self.current_match()) {
+                    (0, _) => ui.weak("No matches"),
+                    (n, Some(i)) => ui.weak(format!("{i} of {n}{more}")),
+                    (n, None) => ui.weak(format!("{n}{more} matches")),
+                };
+            }
+            close |= ui.small_button(ic::X).on_hover_text("Close find (Esc)").clicked();
+        });
+        if let Some(back) = step {
+            self.step_match(back, false);
+            if focused {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        if close {
+            self.find.open = false;
+            self.find.cancel.store(true, Ordering::Relaxed);
+            (self.find.rx, self.find.matches, self.find.searched) = (None, None, None);
         }
     }
 
@@ -340,6 +584,9 @@ impl Viewer {
         });
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.find.open {
+            self.find_bar(ui);
         }
         if let Some((a, b, _)) = self.selection {
             ui.horizontal_wrapped(|ui| {
@@ -516,6 +763,8 @@ impl Viewer {
             let focused = self.cursor == Some(at);
             let style = if selected || focused {
                 format(visuals.selection.stroke.color, visuals.selection.bg_fill)
+            } else if self.find.open && self.find.covers(at, side) {
+                format(visuals.text_color(), visuals.selection.bg_fill.gamma_multiply(0.45))
             } else if different {
                 format(visuals.text_color(), visuals.warn_fg_color.gamma_multiply(0.29))
             } else {
@@ -740,5 +989,132 @@ impl App {
                 Ok((Tab::Diff(Box::new(diff)), false))
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Waits for the running search and applies its result like a frame would.
+    fn finish(view: &mut Viewer, ctx: &egui::Context) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while view.find.rx.is_some() {
+            assert!(Instant::now() < deadline, "search did not finish");
+            view.poll(ctx);
+        }
+    }
+
+    fn search(view: &mut Viewer, ctx: &egui::Context, query: &str, text: bool) {
+        view.find.query = query.into();
+        view.find.text = text;
+        view.refresh_find(ctx);
+        finish(view, ctx);
+    }
+
+    #[test]
+    fn finds_hex_with_or_without_spaces_and_text_then_steps_and_wraps() {
+        let ctx = egui::Context::default();
+        let mut bytes = vec![0u8; 100];
+        bytes[10..14].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        bytes[70..74].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        bytes[40..45].copy_from_slice(b"Hello");
+        let mut view = Viewer::file("a.bin".into(), Source::fixture(&bytes).unwrap());
+        view.open_find();
+        assert!(view.find.open && view.find.focus);
+
+        for query in ["DE AD BE EF", "deadbeef", "DEAD BEEF", "0xDE 0xAD 0xBE 0xEF", "de ?? be ef"] {
+            search(&mut view, &ctx, query, false);
+            assert_eq!(view.find.matches.as_ref().unwrap().offsets, [10, 70], "{query}");
+            // The first match is revealed and selected.
+            assert_eq!((view.cursor, view.selection), (Some(10), Some((10, 13, false))), "{query}");
+        }
+        assert_eq!(view.current_match(), Some(1));
+        assert!(view.find.covers(13, false) && !view.find.covers(14, false));
+        view.step_match(false, false);
+        assert_eq!((view.cursor, view.current_match()), (Some(70), Some(2)));
+        view.step_match(false, false);
+        assert_eq!(view.cursor, Some(10), "wraps to the first");
+        view.step_match(true, false);
+        assert_eq!(view.cursor, Some(70), "wraps back to the last");
+
+        search(&mut view, &ctx, "hello", true);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [40]);
+        view.find.case_sensitive = true;
+        view.refresh_find(&ctx);
+        finish(&mut view, &ctx);
+        assert!(view.find.matches.as_ref().unwrap().offsets.is_empty());
+
+        search(&mut view, &ctx, "DE A", false);
+        assert!(view.find.error.is_some() && view.find.matches.is_none());
+
+        // Draw frames with the bar and highlighted matches (debug builds check egui's asserts);
+        // Enter in the focused field steps to the next match, Escape closes the bar.
+        search(&mut view, &ctx, "DEADBEEF", false);
+        let frame = |view: &mut Viewer, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| view.show(ui));
+            output.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            frame(&mut view, vec![]);
+            view.poll(&ctx);
+        }
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Revealed from the cursor (left at the text match, 40).
+        assert_eq!(view.cursor, Some(70));
+        frame(&mut view, vec![key(Key::Enter)]);
+        assert_eq!(view.cursor, Some(10));
+        frame(&mut view, vec![key(Key::Escape)]);
+        assert!(!view.find.open && view.find.matches.is_none());
+    }
+
+    #[test]
+    fn finds_in_the_chosen_side_of_a_comparison_and_seeds_from_the_selection() {
+        let ctx = egui::Context::default();
+        let pair = Pair {
+            left: Source::fixture(&[1, 2, 3, 4]).unwrap(),
+            right: Source::fixture(&[9, 1, 2, 3, 4, 1, 2]).unwrap(),
+        };
+        let mut view = Viewer::comparison("b.bin".into(), "a / b".into(), pair, ("a".into(), "b".into()), &ctx);
+        view.window = Some(Window {
+            rows: 0..1,
+            left: vec![1, 2, 3, 4],
+            right: vec![9, 1, 2, 3, 4, 1, 2],
+        });
+        view.selection = Some((6, 5, true));
+        view.open_find();
+        assert_eq!((view.find.query.as_str(), view.find.right), ("01 02", true));
+        view.cursor = None;
+        view.refresh_find(&ctx);
+        finish(&mut view, &ctx);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [1, 5]);
+        assert!(view.find.covers(2, true) && !view.find.covers(1, false));
+        view.find.right = false;
+        view.refresh_find(&ctx);
+        finish(&mut view, &ctx);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [0]);
+    }
+
+    #[test]
+    fn skips_the_gaps_of_a_firmware_image() {
+        let ctx = egui::Context::default();
+        // Two 2-byte blocks far apart: the padding between them is zeros but isn't data.
+        let image = crate::firmware::parse(":020000000000FE\n:020100000000FD\n:00000001FF\n").unwrap();
+        let (bytes, map) = crate::firmware::layout(image, ROW_SIZE);
+        let mut view = Viewer::firmware("f.hex".into(), Source::from_bytes(&bytes).unwrap(), map);
+        search(&mut view, &ctx, "0000", false);
+        let offsets = view.find.matches.as_ref().unwrap().offsets.clone();
+        assert_eq!(offsets.len(), 2, "{offsets:?}");
+        assert!(offsets.iter().all(|&o| view.map.as_ref().unwrap().present(o)));
     }
 }
