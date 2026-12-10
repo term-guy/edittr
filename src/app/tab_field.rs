@@ -39,6 +39,17 @@ fn insert_typed_tab(ui: &egui::Ui, id: egui::Id, text: &mut String) -> bool {
     true
 }
 
+/// Focuses the field `id` with all of `text` selected: Ctrl+F / Ctrl+Shift+F with nothing
+/// selected show the last query highlighted, ready to search again or to be typed over.
+pub(super) fn focus_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+    egui::TextEdit::store_state(ctx, id, state);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 /// A single-line field where Ctrl+Tab types a tab and tabs show as the editor's
 /// whitespace arrow. `build` adds the field's own settings (hint, width, ...).
 pub(super) fn show(

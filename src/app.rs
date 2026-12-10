@@ -2341,7 +2341,7 @@ impl App {
         .response
         .response;
         if std::mem::take(&mut st.focus) {
-            r.request_focus();
+            tab_field::focus_all(ui.ctx(), query_id, &st.opts.query);
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if self.search_replace.shown {
@@ -4573,7 +4573,7 @@ fn large_view(ui: &mut egui::Ui, v: &mut crate::large::Viewer) -> Option<(String
                 v.query = text;
                 v.start_find(&ctx);
             }
-            r.request_focus();
+            tab_field::focus_all(&ctx, r.id, &v.query);
         }
         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             v.start_find(&ctx);

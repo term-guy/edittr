@@ -286,10 +286,11 @@ impl Pair {
     }
 }
 
-/// What the hex view's find looks for: bytes (`None` = any byte, typed `??`), optionally ignoring ASCII case.
+/// What the hex view's find looks for: per byte a value and a mask of the bits that must
+/// match (0xFF a whole byte, 0xF0 only its high digit, 0 any byte), optionally ignoring ASCII case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pattern {
-    bytes: Vec<Option<u8>>,
+    bytes: Vec<(u8, u8)>,
     fold_case: bool,
 }
 
@@ -297,42 +298,41 @@ pub(crate) struct Pattern {
 pub(crate) const MAX_MATCHES: usize = 1_000_000;
 
 impl Pattern {
-    /// Hex bytes, with or without spaces between them: `DE AD BE EF`, `DEADBEEF`, `de ad beef`,
-    /// `0xDE, 0xAD`; `??` matches any byte.
+    /// Hex digits, with or without spaces: `DE AD BE EF`, `DEADBEEF`, `de ad beef`, `0xDE, 0xAD`.
+    /// A partial byte matches on its high digit (`ABC` finds `AB C0`…`AB CF`), and `?` is any
+    /// digit (`??` any byte).
     pub(crate) fn hex(text: &str) -> Result<Self, String> {
-        let mut digits = String::new();
+        let mut digits = Vec::new();
         for token in text.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()) {
             let token = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token);
-            if let Some(bad) = token.chars().find(|c| !c.is_ascii_hexdigit() && *c != '?') {
-                return Err(format!("'{bad}' is not a hex digit"));
+            for c in token.chars() {
+                digits.push(match c {
+                    '?' => None,
+                    _ => Some(c.to_digit(16).ok_or_else(|| format!("'{c}' is not a hex digit"))? as u8),
+                });
             }
-            if token.len() % 2 != 0 {
-                return Err(format!("Odd number of hex digits in '{token}'"));
-            }
-            digits.push_str(token);
         }
         let bytes = digits
-            .as_bytes()
             .chunks(2)
-            .map(|pair| match pair {
-                b"??" => Ok(None),
-                _ if pair.contains(&b'?') => Err("Use ?? for any byte".to_string()),
-                _ => Ok(Some(
-                    u8::from_str_radix(std::str::from_utf8(pair).unwrap_or_default(), 16).unwrap_or_default(),
-                )),
+            .map(|pair| {
+                let (high, low) = (pair[0], pair.get(1).copied().flatten());
+                let low_mask = if pair.len() == 2 && low.is_some() { 0x0F } else { 0 };
+                let high_mask = if high.is_some() { 0xF0 } else { 0 };
+                (high.unwrap_or(0) << 4 | low.unwrap_or(0), high_mask | low_mask)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         Ok(Self { bytes, fold_case: false })
     }
 
     /// The UTF-8 bytes of `text`.
     pub(crate) fn text(text: &str, case_sensitive: bool) -> Self {
         Self {
-            bytes: text.bytes().map(Some).collect(),
+            bytes: text.bytes().map(|b| (b, 0xFF)).collect(),
             fold_case: !case_sensitive,
         }
     }
 
+    /// Bytes a match covers (a trailing half byte counts as one).
     pub(crate) fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -342,10 +342,12 @@ impl Pattern {
     }
 
     fn matches_at(&self, haystack: &[u8]) -> bool {
-        self.bytes.iter().zip(haystack).all(|(want, &have)| match want {
-            None => true,
-            Some(want) if self.fold_case => want.eq_ignore_ascii_case(&have),
-            Some(want) => *want == have,
+        self.bytes.iter().zip(haystack).all(|(&(want, mask), &have)| {
+            if self.fold_case {
+                want.eq_ignore_ascii_case(&have)
+            } else {
+                have & mask == want & mask
+            }
         })
     }
 
@@ -356,8 +358,8 @@ impl Pattern {
             return;
         }
         let last = (haystack.len() - len + 1).min(limit);
-        if !self.fold_case && self.bytes.iter().all(Option::is_some) {
-            let needle: Vec<u8> = self.bytes.iter().flatten().copied().collect();
+        if !self.fold_case && self.bytes.iter().all(|&(_, mask)| mask == 0xFF) {
+            let needle: Vec<u8> = self.bytes.iter().map(|&(b, _)| b).collect();
             let finder = memchr::memmem::Finder::new(&needle);
             let mut from = 0;
             while let Some(i) = finder.find(&haystack[from..]).map(|i| from + i) {
@@ -368,10 +370,15 @@ impl Pattern {
             }
             return;
         }
-        // Skip ahead to candidates for the first fixed byte (both cases when folding).
-        let Some((k, first)) = self.bytes.iter().enumerate().find_map(|(k, b)| b.map(|b| (k, b))) else {
+        // Skip ahead to candidates for the first whole byte (both cases when folding).
+        let Some((k, first)) = self
+            .bytes
+            .iter()
+            .enumerate()
+            .find_map(|(k, &(b, mask))| (mask == 0xFF).then_some((k, b)))
+        else {
             for i in 0..last {
-                if !found(i) {
+                if self.matches_at(&haystack[i..]) && !found(i) {
                     return;
                 }
             }
@@ -525,7 +532,7 @@ mod tests {
     #[test]
     fn parses_hex_patterns_with_or_without_spaces() {
         let bytes = |p: Pattern| p.bytes;
-        let want = vec![Some(0xde), Some(0xad), Some(0xbe), Some(0xef)];
+        let want = vec![(0xde, 0xff), (0xad, 0xff), (0xbe, 0xff), (0xef, 0xff)];
         for text in [
             "DE AD BE EF",
             "DEADBEEF",
@@ -536,12 +543,32 @@ mod tests {
         ] {
             assert_eq!(bytes(Pattern::hex(text).unwrap()), want, "{text:?}");
         }
-        assert_eq!(bytes(Pattern::hex("01 ?? 03").unwrap()), [Some(1), None, Some(3)]);
-        assert_eq!(Pattern::hex("ABC").unwrap_err(), "Odd number of hex digits in 'ABC'");
-        assert!(Pattern::hex("A B").is_err() && Pattern::hex("DE A").is_err());
+        assert_eq!(bytes(Pattern::hex("01 ?? 03").unwrap()), [(1, 0xff), (0, 0), (3, 0xff)]);
+        // Partial bytes: a trailing digit is the next byte's high digit; spaces don't matter.
+        for text in ["ABC", "AB C", "A BC", "a b c"] {
+            assert_eq!(bytes(Pattern::hex(text).unwrap()), [(0xab, 0xff), (0xc0, 0xf0)], "{text:?}");
+        }
+        assert_eq!(bytes(Pattern::hex("A").unwrap()), [(0xa0, 0xf0)]);
+        assert_eq!(bytes(Pattern::hex("1? ?2").unwrap()), [(0x10, 0xf0), (0x02, 0x0f)]);
         assert!(Pattern::hex("GG").unwrap_err().contains("'G'"));
-        assert!(Pattern::hex("1?").is_err());
         assert!(Pattern::hex("  ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_partial_bytes() {
+        let source = Source::fixture(&[0xab, 0xcd, 0x0a, 0xbc, 0xab, 0xc0, 0xa1]).unwrap();
+        let (cancel, progress) = (AtomicBool::new(false), AtomicU64::new(0));
+        let find = |q: &str| {
+            source
+                .find_all(&Pattern::hex(q).unwrap(), |_| true, &cancel, &progress)
+                .unwrap()
+                .offsets
+        };
+        assert_eq!(find("ABC"), [0, 4]);
+        assert_eq!(find("AB C"), [0, 4]);
+        assert_eq!(find("A"), [0, 4, 6], "high digit A (0x0A is not)");
+        assert_eq!(find("?A"), [2]);
+        assert_eq!(find("AB CD"), [0]);
     }
 
     #[test]

@@ -356,7 +356,7 @@ impl Viewer {
             let hint = if self.find.text {
                 "Find text"
             } else {
-                "Find hex: DE AD BE EF or DEADBEEF (?? = any byte)"
+                "Find hex: DE AD BE EF, DEADBEEF or DEADB (? = any digit)"
             };
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.find.query)
@@ -366,12 +366,12 @@ impl Viewer {
                     .hint_text(hint),
             );
             if std::mem::take(&mut self.find.focus) {
-                field.request_focus();
+                super::tab_field::focus_all(ui.ctx(), id, &self.find.query);
             }
             self.find.had_focus = field.has_focus();
             if ui
                 .selectable_label(!self.find.text, "Hex")
-                .on_hover_text("Find bytes written in hex, with or without spaces")
+                .on_hover_text("Find bytes written in hex, with or without spaces; an odd last digit matches the high digit of the next byte, ? any digit")
                 .clicked()
             {
                 self.find.text = false;
@@ -1045,8 +1045,15 @@ mod tests {
         finish(&mut view, &ctx);
         assert!(view.find.matches.as_ref().unwrap().offsets.is_empty());
 
-        search(&mut view, &ctx, "DE A", false);
+        search(&mut view, &ctx, "DE AD G", false);
         assert!(view.find.error.is_some() && view.find.matches.is_none());
+
+        // A partial byte: DE AD B finds DE AD BE…, highlighting the half-matched byte too.
+        search(&mut view, &ctx, "DE AD B", false);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [10, 70]);
+        assert!(view.find.covers(12, false) && !view.find.covers(13, false));
+        search(&mut view, &ctx, "DEADB", false);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [10, 70]);
 
         // Draw frames with the bar and highlighted matches (debug builds check egui's asserts);
         // Enter in the focused field steps to the next match, Escape closes the bar.
@@ -1076,6 +1083,24 @@ mod tests {
         assert_eq!(view.cursor, Some(10));
         frame(&mut view, vec![key(Key::Escape)]);
         assert!(!view.find.open && view.find.matches.is_none());
+
+        // Ctrl+F again with nothing selected: the last query, all of it selected, found again.
+        view.selection = None;
+        view.open_find();
+        frame(&mut view, vec![]);
+        frame(&mut view, vec![]);
+        let id = ctx.memory(|m| m.focused()).expect("the find field has focus");
+        let range = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range()).unwrap();
+        assert_eq!(view.find.query, "DEADBEEF");
+        assert_eq!(
+            (
+                range.primary.index.0.min(range.secondary.index.0),
+                range.primary.index.0.max(range.secondary.index.0)
+            ),
+            (0, 8)
+        );
+        finish(&mut view, &ctx);
+        assert_eq!(view.find.matches.as_ref().unwrap().offsets, [10, 70]);
     }
 
     #[test]
