@@ -35,6 +35,8 @@ pub(super) struct OpenJob {
     focus: bool,
     /// Show it in the split editor (it had the focus when the file was asked for).
     into_split: bool,
+    /// Opened soft (Ctrl/Cmd+click, Go to Definition): see `App::soft_tab`.
+    soft: bool,
     rx: Option<Receiver<Result<Opened, String>>>,
 }
 
@@ -70,7 +72,34 @@ pub(super) fn read_disk_text(path: &Path, previous: Option<Encoding>) -> std::io
     Ok(Some(normalize(text, encoding)))
 }
 
+/// Whether `tab` shows the file at `path`.
+pub(super) fn tab_is_file(tab: &Tab, path: &Path) -> bool {
+    match tab {
+        Tab::File(d) => d.path == path,
+        Tab::Large(v) => v.path == path,
+        Tab::Hex(v) => v.is_file(path),
+        Tab::Image(v) => v.is_file(path),
+        _ => false,
+    }
+}
+
 impl App {
+    /// Closes the soft tab once another tab is shown (in the main editor), and keeps it for
+    /// good once its file is edited.
+    pub(super) fn settle_soft_tab(&mut self) {
+        let Some(path) = &self.soft_tab else { return };
+        let Some(i) = self.tabs.iter().position(|tab| tab_is_file(tab, path)) else {
+            self.soft_tab = None;
+            return;
+        };
+        if matches!(&self.tabs[i], Tab::File(d) if d.dirty()) {
+            self.soft_tab = None;
+        } else if i != self.active && self.split != Some(i) {
+            self.soft_tab = None;
+            self.close_tab(i, false);
+        }
+    }
+
     /// Files and folders dragged in from the system's file manager: a hint while they hover,
     /// then each dropped file opens in a tab and a dropped folder becomes the project.
     pub(super) fn file_drops(&mut self, ctx: &egui::Context) {
@@ -127,15 +156,21 @@ impl App {
     }
 
     pub(super) fn open_with_target(&mut self, path: &Path, target: Target) {
+        self.open_tab(path, target, false);
+    }
+
+    /// Opens `path` in a soft tab (unless it is open already): the next file shown replaces it.
+    pub(super) fn open_soft(&mut self, path: &Path, target: Target) {
+        self.open_tab(path, target, true);
+    }
+
+    fn open_tab(&mut self, path: &Path, target: Target, soft: bool) {
         let path = workspace::plain_path(path);
         self.unfocus_pending_opens();
-        if let Some(i) = self.tabs.iter().position(|tab| match tab {
-            Tab::File(d) => d.path == path,
-            Tab::Large(v) => v.path == path,
-            Tab::Hex(v) => v.is_file(&path),
-            Tab::Image(v) => v.is_file(&path),
-            _ => false,
-        }) {
+        if !soft && self.soft_tab.as_ref() == Some(&path) {
+            self.soft_tab = None;
+        }
+        if let Some(i) = self.tabs.iter().position(|tab| tab_is_file(tab, &path)) {
             // The split had the focus: show the file there (in its own view if the main editor
             // shows it too).
             if self.split.is_some() && self.split_focused && matches!(self.tabs[i], Tab::File(_)) {
@@ -161,6 +196,7 @@ impl App {
         if let Some(job) = self.open_jobs.iter_mut().find(|job| job.path == path) {
             job.focus = true;
             job.target = target;
+            job.soft &= soft;
             return;
         }
         let requested = path.clone();
@@ -194,6 +230,7 @@ impl App {
             target,
             focus: true,
             into_split: self.split.is_some() && self.split_focused,
+            soft,
             rx: Some(rx),
         });
     }
@@ -274,6 +311,7 @@ impl App {
             }
             let index = self.tabs.len();
             let path = job.path;
+            let soft = (job.soft && job.focus && !job.into_split).then(|| path.clone());
             match result {
                 Some(Ok(Opened::Text(text))) => {
                     if self.tabs.iter().any(|t| matches!(t, Tab::File(doc) if doc.path == path)) {
@@ -304,6 +342,9 @@ impl App {
                 self.record_tab_recent(index);
             } else if job.focus {
                 self.activate_tab(index);
+                if soft.is_some() {
+                    self.soft_tab = soft;
+                }
             } else {
                 self.record_tab_recent(index);
             }

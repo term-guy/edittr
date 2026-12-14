@@ -595,6 +595,9 @@ pub struct App {
     explorer_scroll_to: Option<PathBuf>,
     /// The active tab (index, tab count) the tab strip last scrolled into view.
     tab_strip_shown: Option<(usize, usize)>,
+    /// A file opened by Ctrl/Cmd+click or Go to Definition, shown in a soft (temporary) tab: it is
+    /// closed once another tab is shown, unless its tab is double-clicked or the file is edited.
+    soft_tab: Option<PathBuf>,
     /// A folder shown from the path bar, highlighted until the next click in the tree.
     explorer_marked: Option<PathBuf>,
     explorer_selection: Option<delete::ExplorerSelection>,
@@ -764,6 +767,7 @@ impl App {
             explorer_revealed: None,
             explorer_scroll_to: None,
             tab_strip_shown: None,
+            soft_tab: None,
             explorer_marked: None,
             explorer_selection: None,
             deletion: None,
@@ -2110,7 +2114,7 @@ impl App {
             goto::Outcome::Found { target, via } => {
                 let rel = self.display_path(&target.path);
                 self.message = format!("{rel}:{} (via {via})", target.line + 1);
-                self.open_at(&target.path, target.line, target.cols);
+                self.open_soft(&target.path, file_open::Target::Position(target.line, target.cols.into()));
             }
             goto::Outcome::NotFound(msg) => {
                 if self.goto_pushed {
@@ -3261,6 +3265,7 @@ impl App {
         let mut close = None;
         let mut selected = None;
         let mut menu: Option<TabMenu> = None;
+        let mut keep = false;
         #[cfg(feature = "tour")]
         let mut tab_rects = Vec::new();
         // The mouse wheel scrolls the tabs sideways (no Shift needed): the strip only scrolls that way.
@@ -3292,7 +3297,21 @@ impl App {
                         Tab::Stash(view) => format!("{} {} diff", ic::GIT_DIFF, view.entry.selector),
                         Tab::Settings => format!("{} Settings", ic::GEAR),
                     };
+                    let soft = self.soft_tab.as_deref().is_some_and(|p| file_open::tab_is_file(tab, p));
+                    let title = if soft {
+                        RichText::new(title).italics()
+                    } else {
+                        RichText::new(title)
+                    };
                     let r = ui.selectable_label(i == self.active, title);
+                    let r = if soft {
+                        r.on_hover_text("Soft-opened: closes when another tab is shown. Double-click to keep it open.")
+                    } else {
+                        r
+                    };
+                    if soft && r.double_clicked() {
+                        keep = true;
+                    }
                     if reveal_active && i == self.active {
                         r.scroll_to_me(None);
                     }
@@ -3361,6 +3380,9 @@ impl App {
         });
         ui.style_mut().always_scroll_the_only_direction = wheel_sideways;
         ui.spacing_mut().scroll = scroll_style;
+        if keep {
+            self.soft_tab = None;
+        }
         #[cfg(feature = "tour")]
         if let Some(t) = &mut self.tour {
             t.tab_rects = tab_rects;
@@ -3479,6 +3501,7 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
+        self.settle_soft_tab();
         if self.tabs.is_empty() {
             self.empty_editor(ui);
             return;
@@ -4454,6 +4477,7 @@ fn editor(
         highlight: doc.text.len() <= HIGHLIGHT_LIMIT,
         whitespace: settings.show_whitespace,
         current_line: settings.highlight_line,
+        selection_matches: settings.highlight_selection,
         indent: &doc.indent,
         comment: doc.comment,
         // Comparisons keep the room for the text: only the editable working copy has one.

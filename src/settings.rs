@@ -37,6 +37,8 @@ pub(crate) struct Settings {
     pub(crate) trim_trailing_whitespace_on_save: bool,
     pub(crate) insert_final_newline_on_save: bool,
     pub(crate) highlight_line: bool,
+    /// Shade the other occurrences of the selected text.
+    pub(crate) highlight_selection: bool,
     /// Show spaces as middle dots and tabs as arrows.
     pub(crate) show_whitespace: bool,
     pub(crate) diff_ignore_eol: bool,
@@ -94,6 +96,7 @@ impl Default for Settings {
             trim_trailing_whitespace_on_save: false,
             insert_final_newline_on_save: false,
             highlight_line: true,
+            highlight_selection: true,
             show_whitespace: false,
             diff_ignore_eol: true,
             diff_first_change: true,
@@ -283,6 +286,7 @@ impl Settings {
                     "trim_trailing_whitespace_on_save" => settings.trim_trailing_whitespace_on_save = value,
                     "insert_final_newline_on_save" => settings.insert_final_newline_on_save = value,
                     "highlight_line" => settings.highlight_line = value,
+                    "highlight_selection" => settings.highlight_selection = value,
                     "show_whitespace" => settings.show_whitespace = value,
                     "diff_ignore_eol" => settings.diff_ignore_eol = value,
                     "diff_first_change" => settings.diff_first_change = value,
@@ -317,6 +321,7 @@ impl Settings {
                     Some((
                         "changes_tree"
                             | "highlight_line"
+                            | "highlight_selection"
                             | "show_whitespace"
                             | "diff_ignore_eol"
                             | "diff_first_change"
@@ -363,6 +368,7 @@ impl Settings {
         }
         text.push_str(&format!("changes_tree={}\n", self.changes_tree));
         text.push_str(&format!("highlight_line={}\n", self.highlight_line));
+        text.push_str(&format!("highlight_selection={}\n", self.highlight_selection));
         text.push_str(&format!("show_whitespace={}\n", self.show_whitespace));
         text.push_str(&format!("diff_ignore_eol={}\n", self.diff_ignore_eol));
         text.push_str(&format!("diff_first_change={}\n", self.diff_first_change));
@@ -661,7 +667,7 @@ mod tests {
         let text = settings.format(previous);
         assert_eq!(
             text,
-            "future_key=one=two\nfuture_key = three\n# A comment\nchanges_tree=false\nhighlight_line=false\nshow_whitespace=false\ndiff_ignore_eol=true\ndiff_first_change=true\ndiff_changes_only=false\ninline_blame=true\nminimap=true\nbracket_colors=true\nsemantic_highlighting=true\nsticky_scroll=true\nsticky_control_flow=true\nsticky_hidden=\nrestore_previous_session=true\nreopen_last_folder=false\ntab_size=4\neditor_font_size=13\nui_font_size=13\nbreadcrumb_font_size=11\nformat_on_save=false\ntrim_trailing_whitespace_on_save=false\ninsert_final_newline_on_save=false\nshow_outline=true\nshow_fps=false\nword_wrap=false\nheader_lines=true\noutline_expanded=true\noutline_grouped=true\noutline_collapsed_groups=\ncolor_window=true\ntheme_preference=system\ntheme_dark=edittr-dark\ntheme_light=edittr-light\n"
+            "future_key=one=two\nfuture_key = three\n# A comment\nchanges_tree=false\nhighlight_line=false\nhighlight_selection=true\nshow_whitespace=false\ndiff_ignore_eol=true\ndiff_first_change=true\ndiff_changes_only=false\ninline_blame=true\nminimap=true\nbracket_colors=true\nsemantic_highlighting=true\nsticky_scroll=true\nsticky_control_flow=true\nsticky_hidden=\nrestore_previous_session=true\nreopen_last_folder=false\ntab_size=4\neditor_font_size=13\nui_font_size=13\nbreadcrumb_font_size=11\nformat_on_save=false\ntrim_trailing_whitespace_on_save=false\ninsert_final_newline_on_save=false\nshow_outline=true\nshow_fps=false\nword_wrap=false\nheader_lines=true\noutline_expanded=true\noutline_grouped=true\noutline_collapsed_groups=\ncolor_window=true\ntheme_preference=system\ntheme_dark=edittr-dark\ntheme_light=edittr-light\n"
         );
         assert!(!Settings::parse(&text).changes_tree);
     }

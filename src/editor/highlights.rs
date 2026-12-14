@@ -94,8 +94,40 @@ pub(super) fn matches<'a>(line: &'a str, term: &'a str) -> impl Iterator<Item = 
     })
 }
 
+/// Other occurrences of the selected text `sel` on `lines` (absolute byte ranges), for a
+/// non-blank selection within one line; plain substring matches, case-sensitive.
+pub(super) fn selection_matches(text: &str, ix: &LineIndex, sel: Range<usize>, lines: impl Iterator<Item = usize>) -> Vec<Range<usize>> {
+    let term = &text[sel.clone()];
+    if sel.is_empty() || term.contains('\n') || term.trim().is_empty() {
+        return Vec::new();
+    }
+    lines
+        .flat_map(|l| {
+            let lr = ix.line_range(text, l);
+            text[lr.clone()]
+                .match_indices(term)
+                .map(move |(i, m)| lr.start + i..lr.start + i + m.len())
+        })
+        .filter(|r| *r != sel)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_occurrences() {
+        let text = "foo.bar(foo)\n  \nfoobar\n";
+        let ix = LineIndex::new(text);
+        // All other occurrences, substrings included, not the selection itself.
+        assert_eq!(selection_matches(text, &ix, 0..3, 0..3), [8..11, 16..19]);
+        // Only on the lines asked for.
+        assert_eq!(selection_matches(text, &ix, 0..3, 2..3), vec![16..19]);
+        // Empty, blank or multi-line selections match nothing.
+        assert!(selection_matches(text, &ix, 3..3, 0..3).is_empty());
+        assert!(selection_matches(text, &ix, 13..15, 0..3).is_empty());
+        assert!(selection_matches(text, &ix, 0..15, 0..3).is_empty());
+    }
+
     use super::*;
 
     #[test]

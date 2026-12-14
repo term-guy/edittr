@@ -422,6 +422,8 @@ pub struct Options<'a> {
     pub highlight: bool,
     pub whitespace: bool,
     pub current_line: bool,
+    /// Shade the other occurrences of a single-line selection.
+    pub selection_matches: bool,
     /// Text inserted by Tab (e.g. four spaces or "\t").
     pub indent: &'a str,
     /// Line comment token for Cmd+/ (None: no toggle).
@@ -1214,6 +1216,14 @@ pub fn show(
         );
         paint_ranges(&mut extras.global_marks.iter().cloned(), global, false);
         paint_ranges(&mut extras.marks.iter().cloned(), mark, false);
+        // Other occurrences of the selected text (one selection on one line), in the visible lines.
+        if opts.selection_matches
+            && let [sel] = st.sels.as_slice()
+        {
+            let lines = galleys.iter().map(|&(l, _)| l);
+            let found = highlights::selection_matches(text, &ix, sel.range(), lines);
+            paint_ranges(&mut found.into_iter(), palette.color(Part::Selection).gamma_multiply(0.35), false);
+        }
         let sel_color = palette.color(Part::Selection).gamma_multiply(if focused { 0.7 } else { 0.4 });
         paint_ranges(&mut st.sels.iter().map(|s| s.range()), sel_color, true);
 
@@ -2695,6 +2705,7 @@ mod tests {
                     highlight: false,
                     whitespace: false,
                     current_line: true,
+                    selection_matches: true,
                     indent: "    ",
                     comment: Some("//"),
                     minimap: false,

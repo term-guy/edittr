@@ -77,6 +77,11 @@ const SECTIONS: &[(&str, &[Item])] = &[
                 "Shade the line the caret is on.",
             ),
             item(
+                Toggle(Setting::HighlightSelection),
+                "Highlight selection occurrences",
+                "Shade the other places in the file where the selected text appears.",
+            ),
+            item(
                 Toggle(Setting::ShowWhitespace),
                 "Show whitespace",
                 "Draw spaces as dots and tabs as arrows.",

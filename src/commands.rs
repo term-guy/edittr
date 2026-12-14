@@ -100,6 +100,7 @@ impl Command {
 pub(crate) enum Setting {
     ColorWindow,
     HighlightLine,
+    HighlightSelection,
     ShowWhitespace,
     DiffIgnoreEol,
     DiffFirstChange,
@@ -127,6 +128,7 @@ impl Setting {
         match self {
             Self::ColorWindow => "Color the whole window from the theme",
             Self::HighlightLine => "Highlight current line",
+            Self::HighlightSelection => "Highlight other occurrences of the selection",
             Self::ShowWhitespace => "Show whitespace",
             Self::DiffIgnoreEol => "Diff: ignore line ending differences",
             Self::DiffFirstChange => "Diff: go to the first change when opened",
@@ -154,6 +156,7 @@ impl Setting {
         match self {
             Self::ColorWindow => &mut settings.color_window,
             Self::HighlightLine => &mut settings.highlight_line,
+            Self::HighlightSelection => &mut settings.highlight_selection,
             Self::ShowWhitespace => &mut settings.show_whitespace,
             Self::DiffIgnoreEol => &mut settings.diff_ignore_eol,
             Self::DiffFirstChange => &mut settings.diff_first_change,
@@ -615,6 +618,11 @@ pub(crate) static COMMANDS: &[Entry] = &[
         &[KeyboardShortcut::new(CMD, Key::Backslash)],
     ),
     Entry::new(ToggleSetting(Setting::HighlightLine), "Toggle current line highlight", &[]),
+    Entry::new(
+        ToggleSetting(Setting::HighlightSelection),
+        "Toggle selection occurrences highlight",
+        &[],
+    ),
     Entry::new(ToggleSetting(Setting::ShowWhitespace), "Toggle whitespace", &[]),
     Entry::new(ToggleSetting(Setting::DiffIgnoreEol), "Diff: ignore line ending differences", &[]),
     Entry::new(
