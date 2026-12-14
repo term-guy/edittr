@@ -368,11 +368,51 @@ fn prepare(path: &Path, text: String, original_crlf: bool, action: Action, confi
 fn write_text(path: &Path, text: &str, crlf: bool, encoding: Encoding) -> std::io::Result<()> {
     let with_endings = crlf.then(|| text.replace('\n', "\r\n"));
     let text = with_endings.as_deref().unwrap_or(text);
-    if encoding == Encoding::Utf8 {
-        return std::fs::write(path, text);
-    }
     // Validate the entire conversion before opening the destination for writing.
-    std::fs::write(path, encoding.encode(text)?)
+    let bytes = if encoding == Encoding::Utf8 {
+        std::borrow::Cow::Borrowed(text.as_bytes())
+    } else {
+        std::borrow::Cow::Owned(encoding.encode(text)?)
+    };
+    // On Windows, antivirus, Controlled Folder Access, OneDrive or an indexer can hold the
+    // file for a moment or interrupt the write (sharing violation, "bad file descriptor"):
+    // try again a few times before reporting it.
+    let attempts = if cfg!(windows) { 4 } else { 1 };
+    let mut attempt = 1;
+    loop {
+        match write_synced(path, &bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < attempts && retry_write(&err) => {
+                std::thread::sleep(std::time::Duration::from_millis(150 * attempt));
+                attempt += 1;
+            }
+            Err(err) if cfg!(windows) && attempts > 1 => {
+                return Err(std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "{err} (tried {attempt} times; antivirus, Controlled Folder Access or a sync app such as OneDrive may be blocking this file)"
+                    ),
+                ));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Writes `bytes` over `path` and flushes it to disk, so a failed write is reported now.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Write errors worth retrying: not a missing folder or text the encoding can't hold.
+fn retry_write(err: &std::io::Error) -> bool {
+    !matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+    )
 }
 
 fn apply_whitespace_edits(doc: &mut Doc, edits: Vec<(Range<usize>, String)>) {

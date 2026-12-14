@@ -9,6 +9,7 @@ mod clangd;
 mod commands;
 mod comments;
 mod compdb;
+mod crash;
 mod desktop_entry;
 mod diagnostics;
 mod diff;
@@ -53,6 +54,7 @@ mod workspace;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    crash::install();
     // Launched from Finder / a desktop menu (no terminal): fix up PATH.
     #[cfg(unix)]
     if std::env::var_os("TERM").is_none() {
