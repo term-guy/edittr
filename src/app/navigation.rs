@@ -246,7 +246,7 @@ impl App {
                 continue;
             }
             // Markdown shortcuts (Ctrl+B, ...) only apply in Markdown files: elsewhere the keys stay free.
-            if matches!(command.id, Command::Markdown(_)) && !self.markdown_active() {
+            if matches!(command.id, Command::Markdown(_)) && (!self.markdown_active() || self.preview_editing()) {
                 continue;
             }
             if ctx.input_mut(|input| command.consume(input)) {

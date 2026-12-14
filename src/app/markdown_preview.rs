@@ -1,6 +1,7 @@
 use super::*;
 use crate::markdown::{self, Block, Content, Marker, Span};
 use egui::text::LayoutJob;
+use std::ops::Range;
 
 #[derive(Default)]
 pub(super) struct Preview {
@@ -15,6 +16,63 @@ pub(super) struct Preview {
     editor_top: Option<f32>,
     reveal: Option<f32>,
     images: Images,
+    /// The block being edited in place (double-click): its source lines in a text box.
+    editing: Option<Editing>,
+    /// An edit made in the preview, applied to the document by the app.
+    change: Option<Change>,
+}
+
+struct Editing {
+    /// Source lines of the block (end exclusive).
+    lines: Range<usize>,
+    text: String,
+    /// The document version the lines were read from.
+    version: u64,
+    focus: bool,
+}
+
+/// An edit made in the preview: replace source `lines` (end exclusive) of document `version`.
+struct Change {
+    lines: Range<usize>,
+    text: String,
+    version: u64,
+}
+
+/// Byte range of source lines `lines` (end exclusive) of `text`, without the last line break.
+fn line_bytes(text: &str, lines: Range<usize>) -> Option<Range<usize>> {
+    let mut starts = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1));
+    let start = starts.nth(lines.start)?;
+    let mut end = text.len();
+    if lines.end > lines.start {
+        let mut rest = std::iter::once(start).chain(text[start..].match_indices('\n').map(|(i, _)| start + i + 1));
+        if let Some(next) = rest.nth(lines.end - lines.start) {
+            end = next - 1;
+        }
+    } else {
+        end = start;
+    }
+    Some(start..end.max(start))
+}
+
+/// Source lines of block `i`: up to the next block on a later line, without trailing blank lines.
+fn block_lines(blocks: &[Block], i: usize, text: &str) -> Range<usize> {
+    let start = blocks[i].line;
+    let total = text.lines().count().max(start + 1);
+    let mut end = blocks[i + 1..].iter().map(|b| b.line).find(|&l| l > start).unwrap_or(total);
+    let lines: Vec<&str> = text.lines().collect();
+    while end > start + 1 && lines.get(end - 1).is_some_and(|l| l.trim().is_empty()) {
+        end -= 1;
+    }
+    start..end
+}
+
+/// The line with its first task box (`[ ]` / `[x]`) flipped.
+fn toggle_task(line: &str) -> Option<String> {
+    let (i, checked) = ["[ ]", "[x]", "[X]"]
+        .iter()
+        .filter_map(|m| line.find(m).map(|i| (i, *m != "[ ]")))
+        .min()?;
+    Some(format!("{}{}{}", &line[..i], if checked { "[ ]" } else { "[x]" }, &line[i + 3..]))
 }
 
 /// Decoded images of the preview, loaded on background threads.
@@ -106,6 +164,11 @@ impl App {
         matches!(self.tabs.get(i), Some(Tab::File(doc)) if matches!(doc.ext().as_str(), "md" | "markdown"))
     }
 
+    /// A block of the preview is being edited in place (its text box takes the keys).
+    pub(super) fn preview_editing(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.editing.is_some())
+    }
+
     pub(super) fn preview_doc(&self) -> Option<u64> {
         self.preview.as_ref().map(|preview| preview.doc)
     }
@@ -181,7 +244,8 @@ impl App {
             .min_size(200.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("{} Preview", doc.name()));
+                    ui.strong(format!("{} Preview", doc.name()))
+                        .on_hover_text("Drag to select text (Ctrl/Cmd+C copies it). Double-click a block to edit its Markdown in place: Ctrl/Cmd+Enter or a click elsewhere applies it, Esc cancels. Click a task box to tick it.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         close = icon_button(ui, ic::X).on_hover_text("Close preview").clicked();
                         if ui
@@ -205,11 +269,23 @@ impl App {
                     });
                 });
                 ui.separator();
-                if let Some(line) = preview.show(ui, &doc.path)
+                if let Some(line) = preview.show(ui, &doc.path, &doc.text, doc.version)
                     && index == self.active
                 {
                     doc.ed.scroll_to_line(line);
                     preview.editor_top = Some(line);
+                }
+                if let Some(change) = preview.change.take() {
+                    match line_bytes(&doc.text, change.lines.clone()) {
+                        Some(range) if change.version == doc.version && !doc.read_only => {
+                            if doc.text[range.clone()] != change.text {
+                                doc.ed.replace(&mut doc.text, range, &change.text);
+                                doc.version += 1;
+                                doc.edited_at = Some(std::time::Instant::now());
+                            }
+                        }
+                        _ => self.message = "The file changed while editing in the preview: the edit was not applied".into(),
+                    }
                 }
             });
         let action = self.preview.as_mut().and_then(|preview| {
@@ -283,7 +359,7 @@ impl Preview {
         }
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, path: &Path) -> Option<f32> {
+    fn show(&mut self, ui: &mut egui::Ui, path: &Path, text: &str, version: u64) -> Option<f32> {
         if self.version.is_none() {
             ui.weak("Rendering preview…");
             return None;
@@ -330,10 +406,55 @@ impl Preview {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(self.offsets[first]);
             let mut delta = 0.0;
+            let double_click = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
             for i in first..end {
                 let saved = self.offsets[i + 1] - self.offsets[i];
                 let y = ui.cursor().min.y;
-                block_ui(ui, &self.blocks[i], path, &mut self.images);
+                let line = self.blocks[i].line;
+                match &mut self.editing {
+                    // The rest of the edited block (its images) is in the text box.
+                    Some(editing) if editing.lines.contains(&line) && editing.lines.start != line => {}
+                    Some(editing) if editing.lines.start == line => {
+                        if let Some(change) = edit_ui(ui, editing) {
+                            self.change = change;
+                            self.editing = None;
+                        }
+                    }
+                    _ => {
+                        let mut task = false;
+                        block_ui(ui, &self.blocks[i], path, &mut self.images, &mut task);
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(ui.min_rect().left(), y),
+                            egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
+                        );
+                        if task && let Some(toggled) = text.lines().nth(line).and_then(toggle_task) {
+                            self.change = Some(Change {
+                                lines: line..line + 1,
+                                text: toggled,
+                                version,
+                            });
+                        } else if double_click
+                            && !matches!(self.blocks[i].content, Content::Image { .. })
+                            && ui.rect_contains_pointer(rect)
+                            && self.editing.is_none()
+                        {
+                            let lines = block_lines(&self.blocks, i, text);
+                            if let Some(range) = line_bytes(text, lines.clone()) {
+                                // Undo the word selection the double-click made.
+                                ui.ctx()
+                                    .plugin::<egui::text_selection::LabelSelectionState>()
+                                    .lock()
+                                    .clear_selection();
+                                self.editing = Some(Editing {
+                                    lines,
+                                    text: text[range].to_owned(),
+                                    version,
+                                    focus: true,
+                                });
+                            }
+                        }
+                    }
+                }
                 let height = (ui.cursor().min.y - y).max(1.0);
                 self.offsets[i] += delta;
                 delta += height - saved;
@@ -378,7 +499,44 @@ fn estimate(block: &Block, width: f32) -> f32 {
     }
 }
 
-fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images) {
+/// The text box of a block edited in place. Returns `Some(change)` when editing ends
+/// (`None` inside: cancelled).
+fn edit_ui(ui: &mut egui::Ui, editing: &mut Editing) -> Option<Option<Change>> {
+    let id = ui.make_persistent_id(("markdown-preview-edit", editing.lines.start));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let apply = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+    let cancel = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    ui.add_space(4.0);
+    let rows = editing.text.lines().count().max(1);
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut editing.text)
+            .id(id)
+            .code_editor()
+            .desired_rows(rows)
+            .desired_width(f32::INFINITY)
+            .hint_text("Markdown"),
+    );
+    ui.weak("Ctrl/Cmd+Enter or click elsewhere: apply  ·  Esc: cancel");
+    ui.add_space(7.0);
+    if std::mem::take(&mut editing.focus) {
+        response.request_focus();
+        return None;
+    }
+    let change = || Change {
+        lines: editing.lines.clone(),
+        text: editing.text.clone(),
+        version: editing.version,
+    };
+    if cancel {
+        Some(None)
+    } else if apply || response.lost_focus() {
+        Some(Some(change()))
+    } else {
+        None
+    }
+}
+
+fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images, task_clicked: &mut bool) {
     let top = ui.cursor().min;
     let mut indent = (block.indent * 19 + block.quotes * 14) as f32;
     indent = indent.min(ui.available_width() / 2.0);
@@ -409,8 +567,19 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images) 
                         return;
                     }
                     Marker::Number(n) => format!("{n}."),
-                    Marker::Task(true) => ic::CHECK_SQUARE.to_owned(),
-                    Marker::Task(false) => ic::SQUARE.to_owned(),
+                    Marker::Task(done) => {
+                        let icon = if *done { ic::CHECK_SQUARE } else { ic::SQUARE };
+                        let r = ui
+                            .add(
+                                egui::Label::new(RichText::new(icon).size(14.0))
+                                    .selectable(false)
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(if *done { "Untick" } else { "Tick" });
+                        *task_clicked = r.clicked();
+                        return;
+                    }
                 };
                 ui.label(RichText::new(text).size(14.0));
             });
@@ -573,11 +742,8 @@ fn text_ui(ui: &mut egui::Ui, path: &Path, spans: &[Span], size: f32, strong: bo
         layout.append(&span.text, 0.0, format);
     }
     let galley = ui.painter().layout_job(layout);
-    let sense = if links.is_empty() {
-        egui::Sense::hover()
-    } else {
-        egui::Sense::click()
-    };
+    // Click and drag: drag selects the text (across blocks), a click opens a link.
+    let sense = egui::Sense::click_and_drag() - egui::Sense::FOCUSABLE;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y), sense);
     let pos = egui::pos2(
         align.align_size_within_range(galley.size().x, rect.x_range()).min - galley.rect.min.x,
@@ -588,6 +754,7 @@ fn text_ui(ui: &mut egui::Ui, path: &Path, spans: &[Span], size: f32, strong: bo
         if let Some((_, link)) = links.iter().find(|(range, _)| range.contains(&cursor.index.0)) {
             let clicked = response.clicked();
             response
+                .clone()
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(link.as_str());
             if clicked && let Some(url) = preview_link(path, link) {
@@ -595,7 +762,19 @@ fn text_ui(ui: &mut egui::Ui, path: &Path, spans: &[Span], size: f32, strong: bo
             }
         }
     }
-    ui.painter().galley(pos, galley, ui.visuals().text_color());
+    let response = if links.is_empty() {
+        response.on_hover_cursor(egui::CursorIcon::Text)
+    } else {
+        response
+    };
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui,
+        &response,
+        pos,
+        galley,
+        ui.visuals().text_color(),
+        egui::Stroke::NONE,
+    );
 }
 
 fn preview_link(path: &Path, link: &str) -> Option<String> {
@@ -608,6 +787,25 @@ fn preview_link(path: &Path, link: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edited_block_source_lines() {
+        let text = "# Title\n\nOne\ntwo\n\n- [ ] task\n- done\n";
+        let blocks = markdown::parse(text);
+        let lines: Vec<_> = (0..blocks.len()).map(|i| block_lines(&blocks, i, text)).collect();
+        assert_eq!(lines, [0..1, 2..4, 5..6, 6..7]);
+        assert_eq!(&text[line_bytes(text, 2..4).unwrap()], "One\ntwo");
+        assert_eq!(&text[line_bytes(text, 6..7).unwrap()], "- done");
+        assert_eq!(&"a\nb"[line_bytes("a\nb", 1..2).unwrap()], "b");
+        assert_eq!(line_bytes(text, 40..41), None);
+    }
+
+    #[test]
+    fn task_boxes_toggle() {
+        assert_eq!(toggle_task("- [ ] buy [x] milk").as_deref(), Some("- [x] buy [x] milk"));
+        assert_eq!(toggle_task("  * [X] done").as_deref(), Some("  * [ ] done"));
+        assert_eq!(toggle_task("plain"), None);
+    }
 
     #[test]
     fn right_click_on_an_image_offers_copy() {
@@ -695,7 +893,7 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    assert!(preview.show(ui, Path::new("sample.md")).is_none());
+                    assert!(preview.show(ui, Path::new("sample.md"), &text, 0).is_none());
                 });
             },
         );
