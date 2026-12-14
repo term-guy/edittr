@@ -280,11 +280,49 @@ pub(super) struct Page {
     desktop_entry: Option<crate::desktop_entry::State>,
     /// The notes folder being typed (saved when the field loses focus).
     notes_folder: Option<String>,
+    /// Browse… was pressed: the folder picker opens after drawing (it needs the window).
+    browse_notes: bool,
 }
 
 impl Page {
     pub(super) fn focus(&mut self) {
         self.focus = true;
+    }
+}
+
+impl App {
+    /// Notes go to `folder` from now on (`None`: the default); the Notes panel lists it.
+    fn set_notes_folder(&mut self, folder: Option<PathBuf>) {
+        self.settings.notes_folder = folder.map(|f| crate::workspace::plain_path(&f));
+        self.settings_page.notes_folder = None;
+        // Forget the old folder's tree, expanded folders and selection.
+        self.notes_panel = Default::default();
+        self.save_settings(&self.ctx.clone());
+        self.message = format!("Notes folder: {}", self.settings.notes_folder().display());
+    }
+
+    /// The folder picker of the notes folder setting's Browse… button.
+    pub(super) fn pick_notes_folder(&mut self, frame: &eframe::Frame) {
+        if !std::mem::take(&mut self.settings_page.browse_notes) {
+            return;
+        }
+        let mut picker = rfd::FileDialog::new().set_title("Notes folder").set_parent(frame);
+        let current = self.settings.notes_folder();
+        if let Some(dir) = [current.as_path(), current.parent().unwrap_or(&current)]
+            .into_iter()
+            .find(|d| d.is_dir())
+        {
+            picker = picker.set_directory(dir);
+        }
+        #[cfg(target_os = "linux")]
+        let (path, failed) = super::folder_picker::pick_folder(picker);
+        #[cfg(not(target_os = "linux"))]
+        let (path, failed) = (picker.pick_folder(), false);
+        if let Some(path) = path {
+            self.set_notes_folder(Some(path));
+        } else if failed {
+            self.message = "No folder picker is available: type the notes folder's path instead".into();
+        }
     }
 }
 
@@ -549,12 +587,24 @@ impl App {
                         let typed = self.settings_page.notes_folder.take().unwrap_or_default();
                         let typed = typed.trim();
                         if typed != current {
-                            self.settings.notes_folder = (!typed.is_empty()).then(|| PathBuf::from(typed));
-                            self.save_settings(&ui.ctx().clone());
+                            self.set_notes_folder((!typed.is_empty()).then(|| PathBuf::from(typed)));
                         }
                     } else if !response.has_focus() {
                         self.settings_page.notes_folder = None;
                     }
+                    ui.horizontal(|ui| {
+                        if ui.button("Browse…").on_hover_text("Choose the notes folder").clicked() {
+                            self.settings_page.browse_notes = true;
+                        }
+                        if self.settings.notes_folder.is_some()
+                            && ui
+                                .button("Default")
+                                .on_hover_text("Use \"edittr notes\" in your Documents folder again")
+                                .clicked()
+                        {
+                            self.set_notes_folder(None);
+                        }
+                    });
                 }
                 ExplorerMenu => self.explorer_menu_switch(ui),
                 DesktopEntry => self.desktop_entry_switch(ui),

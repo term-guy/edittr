@@ -4287,6 +4287,7 @@ impl eframe::App for App {
         self.call_hierarchy_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.open_requested_folder(frame);
+        self.pick_notes_folder(frame);
         self.save_as_dialog(frame);
         self.insert_image_dialog(frame);
         self.dialogs(&ctx);
