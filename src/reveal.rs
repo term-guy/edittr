@@ -1,7 +1,7 @@
 //! Show a file in the system file manager, selected (Finder, File Explorer, or the
 //! Linux file manager through the FileManager1 D-Bus interface, else its folder).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// The menu label for the platform's file manager.
@@ -64,8 +64,26 @@ fn commands(path: &Path) -> Vec<Command> {
     list
 }
 
+/// `path` as the file manager needs it: absolute, with Windows separators and without the
+/// `\\?\` prefix (File Explorer ignores `/select,` with anything else and opens a default
+/// folder, often the Desktop). A file that is gone (renamed, deleted) gives its closest folder.
+fn target(path: &Path) -> PathBuf {
+    let mut path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(windows) {
+        path = crate::workspace::plain_path(Path::new(&path.to_string_lossy().replace('/', "\\")));
+    }
+    let mut shown = path.as_path();
+    while !shown.exists()
+        && let Some(parent) = shown.parent()
+    {
+        shown = parent;
+    }
+    shown.to_path_buf()
+}
+
 /// Show `path` in the file manager. Blocks until the launcher returns: run it off the UI thread.
 pub(crate) fn reveal(path: &Path) -> Result<(), String> {
+    let path = &target(path);
     let mut last = String::from("no file manager found");
     for command in commands(path) {
         let mut command = quiet(command);
@@ -77,4 +95,25 @@ pub(crate) fn reveal(path: &Path) -> Result<(), String> {
         }
     }
     Err(format!("Could not show {} in the file manager: {last}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_are_absolute_and_exist() {
+        let dir = std::env::temp_dir().join(format!("edittr-reveal-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("sub").join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(target(&file), file);
+        // Gone: its closest existing folder.
+        assert_eq!(target(&dir.join("sub").join("gone").join("b.txt")), dir.join("sub"));
+        // Mixed separators, as from `repo.join("src/a.txt")`.
+        let mixed = PathBuf::from(format!("{}/sub/a.txt", dir.display()));
+        assert_eq!(target(&mixed), if cfg!(windows) { file.clone() } else { mixed.clone() });
+        assert!(target(Path::new("relative-name")).is_absolute());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
