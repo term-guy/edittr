@@ -60,6 +60,137 @@ pub(crate) struct Block {
 }
 
 pub(crate) fn parse(source: &str) -> Vec<Block> {
+    // Jira-style tables (rows of `|cell|` or `||header||`, no `|---|` line) are read here; the
+    // Markdown parser gets blank lines in their place, so every block keeps its source line.
+    let (source, tables) = pipe_tables(source);
+    let mut blocks = parse_markdown(&source);
+    for table in tables {
+        let at = blocks.partition_point(|b| b.line <= table.line);
+        blocks.insert(at, table);
+    }
+    blocks
+}
+
+/// Whether `line` is a table row: it starts with `|` (indented less than a code block).
+fn is_row(line: &str) -> bool {
+    let rest = line.trim_start();
+    line.len() - rest.len() < 4 && rest.starts_with('|')
+}
+
+/// A Markdown table's `|---|:--:|` line.
+fn is_delimiter(line: &str) -> bool {
+    let line = line.trim();
+    line.contains('-') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// The cells of a Jira-style row: (header, text). `||` starts a header cell, `|` a normal one
+/// (`||Heading|cell|` is a row with a header column); `\|` is a literal pipe.
+fn row_cells(line: &str) -> Vec<(bool, &str)> {
+    let line = line.trim();
+    let mut header = line.starts_with("||");
+    let mut rest = &line[if header { 2 } else { 1 }..];
+    let mut cells = Vec::new();
+    loop {
+        let bytes = rest.as_bytes();
+        let end = (0..bytes.len()).find(|&i| bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'\\'));
+        let Some(end) = end else {
+            if !rest.trim().is_empty() {
+                cells.push((header, rest));
+            }
+            return cells;
+        };
+        cells.push((header, &rest[..end]));
+        rest = &rest[end..];
+        header = rest.starts_with("||");
+        rest = &rest[if header { 2 } else { 1 }..];
+        if rest.trim().is_empty() {
+            return cells;
+        }
+    }
+}
+
+/// The inline content of a table cell; Jira's `\\` and `<br>` break its line.
+fn cell_spans(text: &str, header: bool) -> Vec<Span> {
+    let text = text.trim().replace("\\\\", "<br>");
+    let mut spans = parse_markdown(&text)
+        .into_iter()
+        .find_map(|block| match block.content {
+            Content::Text { spans, .. } => Some(spans),
+            _ => None,
+        })
+        .unwrap_or_default();
+    for span in &mut spans {
+        span.style.bold |= header;
+    }
+    spans
+}
+
+/// Takes Jira-style tables out of `source`: the text with blank lines in their place, and their rows.
+/// Runs of `|` lines whose second line is `|---|` are Markdown tables and stay.
+fn pipe_tables(source: &str) -> (std::borrow::Cow<'_, str>, Vec<Block>) {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut taken = vec![false; lines.len()];
+    let mut tables = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let text = lines[i].trim_start();
+        if let Some(f) = fence {
+            if text.starts_with(f) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(f) = ["```", "~~~"].into_iter().find(|f| text.starts_with(f)) {
+            fence = Some(f);
+            i += 1;
+            continue;
+        }
+        if !is_row(lines[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < lines.len() && is_row(lines[i]) {
+            i += 1;
+        }
+        if i - start >= 2 && is_delimiter(lines[start + 1]) {
+            continue;
+        }
+        let rows: Vec<_> = (start..i).map(|l| row_cells(lines[l])).collect();
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        for (l, cells) in (start..i).zip(rows) {
+            taken[l] = true;
+            let header = !cells.is_empty() && cells.iter().all(|(header, _)| *header);
+            let mut cells: Vec<Vec<Span>> = cells.into_iter().map(|(h, text)| cell_spans(text, h)).collect();
+            cells.resize_with(columns, Vec::new);
+            tables.push(Block {
+                line: l,
+                indent: 0,
+                quotes: 0,
+                marker: None,
+                content: Content::Table {
+                    align: vec![Alignment::None; columns].into(),
+                    header,
+                    cells,
+                },
+            });
+        }
+    }
+    if tables.is_empty() {
+        return (source.into(), tables);
+    }
+    let text = lines
+        .iter()
+        .zip(&taken)
+        .map(|(line, taken)| if *taken { "" } else { *line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text.into(), tables)
+}
+
+fn parse_markdown(source: &str) -> Vec<Block> {
     let events = Parser::new_ext(
         source,
         Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
@@ -272,6 +403,8 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
                 }
                 return;
             }
+            // `<br>` breaks the line: the only way to put one in a table cell.
+            Event::InlineHtml(html) if is_line_break(&html) => "\n".into(),
             Event::Text(text) | Event::InlineHtml(text) => text.into_string(),
             Event::Code(code) => {
                 style.code = true;
@@ -314,9 +447,58 @@ impl<'a, I: Iterator<Item = (Event<'a>, Range<usize>)>> Blocks<'a, I> {
     }
 }
 
+/// `<br>`, `<br/>` or `<br />`, any case.
+fn is_line_break(html: &str) -> bool {
+    let tag = html.trim().to_ascii_lowercase();
+    let Some(inner) = tag.strip_prefix("<br").and_then(|t| t.strip_suffix('>')) else {
+        return false;
+    };
+    matches!(inner.trim(), "" | "/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cell_texts(block: &Block) -> (bool, Vec<String>) {
+        let Content::Table { header, cells, .. } = &block.content else {
+            panic!("expected a table row, got {block:?}")
+        };
+        (*header, cells.iter().map(|c| c.iter().map(|s| s.text.as_str()).collect()).collect())
+    }
+
+    #[test]
+    fn jira_tables_need_no_delimiter_line() {
+        let doc = parse("Intro\n||Name||Value||\n|a|**b**|\n|c|d\\\\e|\n||Key|x|\n\nAfter\n");
+        assert_eq!(doc.iter().map(|b| b.line).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 6]);
+        assert_eq!(cell_texts(&doc[1]), (true, vec!["Name".into(), "Value".into()]));
+        assert_eq!(cell_texts(&doc[2]), (false, vec!["a".into(), "b".into()]));
+        assert_eq!(cell_texts(&doc[3]), (false, vec!["c".into(), "d\ne".into()]));
+        // A header column: its cell is bold, the row is not a header row.
+        assert_eq!(cell_texts(&doc[4]), (false, vec!["Key".into(), "x".into()]));
+        let Content::Table { cells, .. } = &doc[4].content else {
+            unreachable!()
+        };
+        assert!(cells[0][0].style.bold && !cells[1][0].style.bold);
+        assert!(matches!(&doc[5].content, Content::Text { .. }));
+        // Markdown tables and pipes in code blocks are left to the Markdown parser.
+        let doc = parse("| a | b |\n|---|---|\n| 1 | 2 |\n\n```\n|not|a table|\n```\n");
+        assert_eq!(cell_texts(&doc[0]), (true, vec!["a".into(), "b".into()]));
+        assert!(matches!(&doc[2].content, Content::Code { .. }));
+        assert_eq!(row_cells(r"|a\|b|c|"), [(false, r"a\|b"), (false, "c")]);
+    }
+
+    #[test]
+    fn br_breaks_lines_in_table_cells() {
+        let doc = parse("| a | b |\n|---|---|\n| one<br>two | x<BR/>y<br />z |\n");
+        let Content::Table { cells, .. } = &doc[1].content else {
+            panic!("expected a table row")
+        };
+        let text: Vec<String> = cells.iter().map(|c| c.iter().map(|s| s.text.as_str()).collect()).collect();
+        assert_eq!(text, ["one\ntwo", "x\ny\nz"]);
+        assert!(!is_line_break("<brx>"));
+        assert!(!is_line_break("<b>"));
+    }
 
     #[test]
     fn preserves_inline_styles_and_source_lines() {
