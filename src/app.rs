@@ -593,6 +593,8 @@ pub struct App {
     /// The file last revealed in the Explorer, and one to scroll into view.
     explorer_revealed: Option<PathBuf>,
     explorer_scroll_to: Option<PathBuf>,
+    /// The active tab (index, tab count) the tab strip last scrolled into view.
+    tab_strip_shown: Option<(usize, usize)>,
     /// A folder shown from the path bar, highlighted until the next click in the tree.
     explorer_marked: Option<PathBuf>,
     explorer_selection: Option<delete::ExplorerSelection>,
@@ -761,6 +763,7 @@ impl App {
             expanded: session::FolderSet::default(),
             explorer_revealed: None,
             explorer_scroll_to: None,
+            tab_strip_shown: None,
             explorer_marked: None,
             explorer_selection: None,
             deletion: None,
@@ -3262,6 +3265,19 @@ impl App {
         let mut tab_rects = Vec::new();
         // The mouse wheel scrolls the tabs sideways (no Shift needed): the strip only scrolls that way.
         let wheel_sideways = std::mem::replace(&mut ui.style_mut().always_scroll_the_only_direction, true);
+        // A thin bar below the tabs, not one floating over them that grows on hover and hides the names.
+        let scroll_style = std::mem::replace(
+            &mut ui.spacing_mut().scroll,
+            egui::style::ScrollStyle {
+                bar_width: 4.0,
+                bar_inner_margin: 1.0,
+                ..egui::style::ScrollStyle::solid()
+            },
+        );
+        // When another tab becomes active (a file opened, Go to Definition, ...), bring it into view.
+        let reveal = (self.active, self.tabs.len());
+        let reveal_active = self.tab_strip_shown != Some(reveal);
+        self.tab_strip_shown = Some(reveal);
         egui::ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (i, tab) in self.tabs.iter().enumerate() {
@@ -3277,6 +3293,9 @@ impl App {
                         Tab::Settings => format!("{} Settings", ic::GEAR),
                     };
                     let r = ui.selectable_label(i == self.active, title);
+                    if reveal_active && i == self.active {
+                        r.scroll_to_me(None);
+                    }
                     #[cfg(feature = "tour")]
                     tab_rects.push(r.rect);
                     if r.clicked() {
@@ -3341,6 +3360,7 @@ impl App {
             });
         });
         ui.style_mut().always_scroll_the_only_direction = wheel_sideways;
+        ui.spacing_mut().scroll = scroll_style;
         #[cfg(feature = "tour")]
         if let Some(t) = &mut self.tour {
             t.tab_rects = tab_rects;
