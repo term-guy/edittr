@@ -45,6 +45,8 @@ mod shell_menu;
 mod svn;
 mod symbol_cache;
 mod symbols;
+mod tasks;
+mod terminal;
 mod theme;
 mod tree;
 pub mod vcs;

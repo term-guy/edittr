@@ -48,6 +48,11 @@ pub const X_CIRCLE: &str = "\u{1004F8}";
 pub const X: &str = "\u{1004F6}";
 pub const COLUMNS: &str = "\u{1001E2}";
 pub const ROWS: &str = "\u{1005A2}";
+pub const TERMINAL: &str = "\u{10047E}";
+pub const TERMINAL_WINDOW: &str = "\u{100AE8}";
+pub const PLAY: &str = "\u{1003D0}";
+pub const STOP: &str = "\u{10046C}";
+pub const ARROW_CLOCKWISE: &str = "\u{100036}";
 
 /// Preserve egui's bundled fallbacks and its native system font provider.
 pub(crate) fn definitions(tab_size: usize, editor: Option<&FontData>, ui: Option<&FontData>) -> FontDefinitions {
@@ -126,7 +131,20 @@ mod tests {
         ctx.set_fonts(fonts);
         let mut full = ctx.run_ui(Default::default(), |ui| {
             ui.fonts_mut(|fonts| {
-                for icon in [INFO, LIGHTBULB, WARNING, X_CIRCLE, PENCIL_SIMPLE, WRENCH, TRASH] {
+                for icon in [
+                    INFO,
+                    LIGHTBULB,
+                    WARNING,
+                    X_CIRCLE,
+                    PENCIL_SIMPLE,
+                    WRENCH,
+                    TRASH,
+                    TERMINAL,
+                    TERMINAL_WINDOW,
+                    PLAY,
+                    STOP,
+                    ARROW_CLOCKWISE,
+                ] {
                     assert!(fonts.has_glyphs(&FontId::proportional(14.0), icon), "missing glyph {icon:?}");
                 }
             });

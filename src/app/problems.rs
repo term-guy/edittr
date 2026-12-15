@@ -61,7 +61,12 @@ impl App {
         if let Some(watcher) = &self.watcher {
             watcher.watch_compilation_database(Vec::new());
         }
-        self.problems = Problems::default();
+        // The tasks' problems don't come from the servers.
+        self.problems = Problems {
+            tasks_changed: true,
+            tasks: std::mem::take(&mut self.problems.tasks),
+            ..Default::default()
+        };
     }
 
     pub(super) fn reconfigure_ignored_servers(&mut self) {
@@ -319,6 +324,9 @@ pub(super) struct Problems {
     snapshot: Snapshot,
     requested: HashMap<&'static str, (Weak<lsp::Client>, u64)>,
     rx: Option<Receiver<Snapshot>>,
+    /// What the problem matchers of tasks found, by task label.
+    tasks: HashMap<String, ByPath>,
+    tasks_changed: bool,
 }
 
 #[derive(Default)]
@@ -332,9 +340,9 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn collect(clients: Vec<Arc<lsp::Client>>) -> Self {
+    fn collect(clients: Vec<Arc<lsp::Client>>, tasks: Vec<ByPath>) -> Self {
         let mut snapshot = Self {
-            by_path: diagnostics::merge(clients.iter().map(|client| client.diagnostics_snapshot())),
+            by_path: diagnostics::merge(clients.iter().map(|client| client.diagnostics_snapshot()).chain(tasks)),
             ..Self::default()
         };
         snapshot.files = snapshot.by_path.keys().cloned().collect();
@@ -371,9 +379,11 @@ impl Problems {
                 previous.as_ptr() == Arc::as_ptr(client) && *generation == client.diagnostics_generation()
             })
         });
-        if unchanged && count == self.requested.len() {
+        if unchanged && count == self.requested.len() && !self.tasks_changed {
             return;
         }
+        self.tasks_changed = false;
+        let tasks = self.tasks.values().cloned().collect();
         self.requested.clear();
         let clients = sources()
             .map(|client| {
@@ -382,7 +392,20 @@ impl Problems {
                 client.clone()
             })
             .collect();
-        self.rx = Some(background(ctx, move || Snapshot::collect(clients)));
+        self.rx = Some(background(ctx, move || Snapshot::collect(clients, tasks)));
+    }
+
+    pub(super) fn set_task(&mut self, label: &str, found: ByPath) {
+        if found.is_empty() {
+            self.remove_task(label);
+        } else {
+            self.tasks.insert(label.to_owned(), found);
+            self.tasks_changed = true;
+        }
+    }
+
+    pub(super) fn remove_task(&mut self, label: &str) {
+        self.tasks_changed |= self.tasks.remove(label).is_some();
     }
 
     pub(super) fn badge_count(&self) -> usize {

@@ -53,6 +53,13 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Diagnostics**: errors and warnings as squiggles, in a Problems panel and as counts in the status bar
 - **Switch between C/C++ source and header** (`Alt+O`)
 
+### Terminal and tasks
+
+- **Terminal** (``Ctrl+` ``): your shell in a panel below the editor, with tabs (middle-click closes one), colors, scrollback and full-screen programs such as vim or htop. `Ctrl/Cmd+click` opens a link, or a printed file such as `src/main.c:12:5` or `main.c#L12` in the editor: from the shell's current folder or, failing that, anywhere in the project (when several files match, you choose). While it has the keyboard, `Ctrl` keys go to the shell; the editor's shortcuts need `Cmd` (macOS) or `Ctrl+Shift` (Windows and Linux)
+- **Run selection or line in terminal** (command palette) sends it to the open shell and stays in the editor
+- **VS Code tasks**: **Run task…** lists the tasks of `.vscode/tasks.json` and the ones found in `package.json`, `Cargo.toml` and the `Makefile`, the last ones you ran first. **Run build task** (`Ctrl/Cmd+Shift+B`) runs the default one. Open files are saved first, as in VS Code. **Rerun last task**, **Stop task** and **Configure tasks** are in the command palette
+- Supported in `tasks.json`: `shell`, `process`, `npm`, `cargo` and `typescript` tasks, per-platform settings, `dependsOn` (in parallel or in sequence), `${...}` variables, `promptString` and `pickString` inputs, background tasks, and problem matchers (VS Code's common ones, or your own), whose errors show up in the Problems panel and the editor. Not supported: `${command:...}`, tasks that start when the folder opens, and task types added by extensions
+
 ### Search
 
 - **Search in files** (`Ctrl/Cmd+Shift+F`, which searches the selected text right away): press **Enter** to search the whole folder in the background, open files first, with match case / whole word / regex toggles; results are grouped by file and clicking one opens the file with the match selected. The matches are also highlighted in the open file (blue, apart from the file's own Find matches in amber). Respects `.gitignore` and skips binary files and files over 4 MB
@@ -204,6 +211,9 @@ On Linux you need the usual windowing dev packages (see `.github/workflows/build
 | `Ctrl/Cmd+/` | Toggle comment |
 | `Ctrl/Cmd+Alt+[` / `]` | Fold / unfold |
 | `Ctrl/Cmd+\` | Split editor |
+| ``Ctrl+` `` | Show the terminal, or hide it when it has the keyboard |
+| ``Ctrl+Shift+` `` | New terminal |
+| `Ctrl/Cmd+Shift+B` | Run build task |
 | `Shift+Alt+F` | Format document |
 | `Ctrl/Cmd+S` | Save |
 | `Ctrl/Cmd+W` | Close tab |

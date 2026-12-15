@@ -1,7 +1,7 @@
 use super::{App, Side, Tab, VcsOperation, background, fuzzy_filter, fuzzy_filter_with_bonus, project_files, receive};
 use crate::commands::{self, COMMANDS, Command};
 use crate::vcs::{Stash, Vcs};
-use crate::{symbols, workspace};
+use crate::{symbols, tasks, workspace};
 use eframe::egui::{self, Key, Modifiers};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ enum Mode {
     Document { id: u64, version: u64 },
     Workspace,
     Stashes(Command),
+    Tasks,
 }
 
 impl Mode {
@@ -31,6 +32,7 @@ impl Mode {
             Self::Document { .. } => commands::entry(Command::DocumentSymbols).title,
             Self::Workspace => commands::entry(Command::WorkspaceSymbols).title,
             Self::Stashes(command) => commands::entry(command).title,
+            Self::Tasks => commands::entry(Command::RunTask).title,
         }
     }
 }
@@ -39,6 +41,7 @@ enum Action {
     Command(Command),
     Symbol(symbols::Symbol),
     Stash(Command, Stash),
+    Task(Arc<tasks::File>, String),
 }
 
 struct Row {
@@ -187,6 +190,8 @@ impl Picker {
                     "Finding symbols…"
                 } else if matches!(self.mode, Mode::Commands) {
                     "No matching commands"
+                } else if matches!(self.mode, Mode::Tasks) {
+                    "No matching tasks"
                 } else if matches!(self.mode, Mode::Workspace) && self.query.trim().is_empty() {
                     "Type a symbol name to search the workspace"
                 } else {
@@ -254,6 +259,8 @@ impl App {
         if forward {
             self.run_command(Command::GoForward);
         }
+        let in_terminal = self.terminals.focused(ctx);
+        let mac = ctx.os() == egui::os::OperatingSystem::Mac;
         for command in commands::dispatch_order()
             .iter()
             .filter(|c| c.id != Command::Commit && c.dispatches())
@@ -266,7 +273,14 @@ impl App {
             if matches!(command.id, Command::Markdown(_)) && (!self.markdown_active() || self.preview_editing()) {
                 continue;
             }
-            if ctx.input_mut(|input| command.consume(input)) {
+            let pressed = ctx.input_mut(|input| {
+                if in_terminal {
+                    command.consume_in_terminal(input, mac)
+                } else {
+                    command.consume(input)
+                }
+            });
+            if pressed {
                 self.run_command(command.id);
             }
         }
@@ -331,6 +345,18 @@ impl App {
                 self.side_open = true;
             }
             Command::ToggleSidebar => self.side_open = !self.side_open,
+            Command::ToggleTerminal => self.toggle_terminal(),
+            Command::NewTerminal => {
+                self.new_terminal();
+            }
+            Command::CloseTerminal => self.close_terminal(),
+            Command::ClearTerminal => self.clear_terminal(),
+            Command::RunInTerminal => self.run_in_terminal(),
+            Command::RunTask => self.run_task(),
+            Command::RunBuildTask => self.run_build_task(),
+            Command::RerunTask => self.rerun_task(),
+            Command::StopTask => self.stop_task(),
+            Command::ConfigureTasks => self.configure_tasks(),
             Command::SourceControl => {
                 self.side = Side::Changes;
                 self.side_open = true;
@@ -480,7 +506,7 @@ impl App {
         if self.confirm.is_some() || self.install_prompt.is_some() || self.open_folder.is_some() || self.open_folder_choice.is_some() {
             return;
         }
-        let mut picker = match cmd {
+        let picker = match cmd {
             Command::Palette => {
                 let mut picker = Picker::new(Mode::Commands);
                 let mut entries: Vec<_> = COMMANDS
@@ -602,6 +628,29 @@ impl App {
             }
             _ => return,
         };
+        self.show_picker(picker);
+    }
+
+    /// Choose among `order` (indices into the file's tasks).
+    pub(super) fn pick_task(&mut self, file: Arc<tasks::File>, order: Vec<usize>) {
+        let mut picker = Picker::new(Mode::Tasks);
+        picker.set_rows(
+            order
+                .into_iter()
+                .map(|i| {
+                    let task = &file.tasks[i];
+                    Row {
+                        title: task.label.clone(),
+                        detail: task.detail.clone().unwrap_or_else(|| task.source.to_owned()),
+                        action: Action::Task(file.clone(), task.label.clone()),
+                    }
+                })
+                .collect(),
+        );
+        self.show_picker(picker);
+    }
+
+    fn show_picker(&mut self, mut picker: Picker) {
         picker.previous_focus = match &self.picker {
             Some(previous) => previous.previous_focus,
             None => self.ctx.memory(|memory| memory.focused()),
@@ -679,6 +728,7 @@ impl App {
                 }
                 Action::Symbol(symbol) => self.reveal_symbol(picker.mode, symbol),
                 Action::Stash(command, stash) => self.select_stash(command, stash),
+                Action::Task(file, label) => self.prepare_task(file, label),
             }
         }
     }

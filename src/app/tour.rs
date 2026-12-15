@@ -34,6 +34,9 @@ const STEPS: &[&str] = &[
     "call-hierarchy",
     "find-replace",
     "command-palette",
+    "terminal",
+    "run-task",
+    "task-problems",
     "source-control",
     "source-control-tree",
     "discard-folder",
@@ -61,6 +64,24 @@ const STEPS: &[&str] = &[
     "hex-view",
     "hex-comparison",
 ];
+
+/// Colors, box drawing, wide characters and a file position.
+const TERMINAL_DEMO: &str = r"printf '\033[1mbold\033[0m \033[31mred \033[32mgreen \033[33myellow \033[34mblue \033[45;97m on magenta \033[0m\n┌──────┐ 漢字 ✓ é\n│ \033[7mbox\033[0m  │ ▀▄█▌▐\n└──────┘ src/ui/graph.rs:12:5\n'";
+
+const TASKS: &str = r#"{
+    // Comments are fine here.
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "build",
+            "type": "shell",
+            "command": "echo 'a.rs:1:1: error: example problem'; echo 'a.rs:2:1: warning: example warning'; exit 1",
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": "$gcc"
+        },
+        { "label": "watch", "type": "shell", "command": "sleep 60", "isBackground": true, "detail": "Rebuild on changes" },
+    ]
+}"#;
 
 impl Tour {
     pub fn from_env() -> Option<Tour> {
@@ -225,6 +246,9 @@ impl Tour {
             }
         }
         let feature_ready = match name {
+            "terminal" => self.started.elapsed() > std::time::Duration::from_millis(3500),
+            "run-task" => app.picker.is_some(),
+            "task-problems" => app.problems.badge_count() > 0,
             "file-history" | "file-history-diff" => !app
                 .tabs
                 .iter()
@@ -366,7 +390,23 @@ impl Tour {
                     p.set_query_for_tour("tog");
                 }
             }
+            "terminal" => {
+                app.picker = None;
+                app.terminal_for_tour(TERMINAL_DEMO);
+            }
+            "run-task" => {
+                let _ = std::fs::create_dir_all(self.demo.join(".vscode"));
+                let _ = std::fs::write(self.demo.join(".vscode/tasks.json"), TASKS);
+                app.run_task();
+            }
+            "task-problems" => {
+                app.picker = None;
+                app.open_problems();
+                app.run_build_task();
+            }
             "source-control" => {
+                app.close_terminal();
+                app.close_terminal();
                 app.picker = None;
                 app.side = Side::Changes;
                 app.settings.changes_tree = false;

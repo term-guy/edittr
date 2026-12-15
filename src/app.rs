@@ -26,6 +26,7 @@ mod outline;
 mod problems;
 mod rename_file;
 mod repositories;
+mod run_tasks;
 mod search_replace;
 mod semantic;
 mod session;
@@ -33,6 +34,7 @@ mod settings_page;
 mod shortcuts_page;
 mod stash;
 mod tab_field;
+mod terminals;
 #[cfg(feature = "tour")]
 mod tour;
 
@@ -576,6 +578,8 @@ pub struct App {
     /// Recently opened folders, most recent first.
     recent: Vec<PathBuf>,
     recent_commands: crate::recent_commands::RecentCommands,
+    terminals: terminals::Terminals,
+    tasks: run_tasks::Tasks,
     repo: Option<PathBuf>,
     vcs: Option<Vcs>,
     repo_rx: Option<Receiver<Result<DetectedRepo, String>>>,
@@ -755,6 +759,8 @@ impl App {
             code_navigation: code_navigation::CodeNavigation::default(),
             recent: load_recent(),
             recent_commands: crate::recent_commands::RecentCommands::load(),
+            terminals: Default::default(),
+            tasks: Default::default(),
             side: Side::Explorer,
             side_open: true,
             tabs: Vec::new(),
@@ -919,6 +925,7 @@ impl App {
         self.pending_changes = Changes::default();
         self.bg_task = None;
         self.amend = false;
+        self.forget_tasks();
         self.quick_open = None;
         self.sessions.recent_files.clear();
         self.picker = None;
@@ -1349,6 +1356,8 @@ impl App {
         self.poll_file_history();
         self.poll_hex_tabs(ctx);
         self.poll_goto();
+        self.poll_terminals();
+        self.poll_tasks();
         self.poll_problems();
         self.poll_c_flags();
         self.poll_picker();
@@ -1986,16 +1995,7 @@ impl App {
             }
             ctx.request_repaint();
             let recent: HashSet<&Path> = recent.iter().map(Path::new).collect();
-            let mut files = project_files(&root, vcs, &ignored);
-            // Gitignored files such as `.env` are often the ones people go looking for.
-            if vcs == Some(Vcs::Git) {
-                files.extend(
-                    crate::git::list_ignored_files(&root)
-                        .into_iter()
-                        .filter(|rel| !workspace::is_ignored(rel, &ignored) && !crate::clangd::is_index_path(Path::new(rel))),
-                );
-            }
-            let paths = files
+            let paths = all_project_files(&root, vcs, &ignored)
                 .into_iter()
                 .filter(|path| !recent.contains(Path::new(path)))
                 .map(PathBuf::from)
@@ -2659,6 +2659,13 @@ impl App {
                 .clicked()
             {
                 self.run_command(Command::QuickOpen);
+            }
+            let terminal = commands::entry(Command::ToggleTerminal);
+            if activity_button(ui, ic::TERMINAL_WINDOW, self.terminals.open)
+                .on_hover_text(format!("Terminal ({})", terminal.shortcut_text(ui.ctx())))
+                .clicked()
+            {
+                self.toggle_terminal_panel();
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
@@ -3935,6 +3942,7 @@ impl App {
         self.lsp_edit_ui(ctx);
         self.graph_dialog(ctx);
         self.stash_dialog(ctx);
+        self.task_inputs_dialog(ctx);
         self.c_flags_dialogs(ctx);
         self.affix_dialog(ctx);
         // Quick open
@@ -4286,6 +4294,7 @@ impl eframe::App for App {
             .exact_size(44.0)
             .show(ui, |ui| self.activity_bar(ui));
         self.show_session_sidebar(ui);
+        self.terminal_panel(ui);
         self.call_hierarchy_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.open_requested_folder(frame);
@@ -5458,6 +5467,20 @@ fn project_files(root: &Path, vcs: Option<Vcs>, ignored: &[String]) -> Vec<Strin
     } else {
         walk_files(root, 50_000, ignored)
     }
+}
+
+/// [`project_files`] and the gitignored ones: files such as `.env` are often the ones people go
+/// looking for.
+fn all_project_files(root: &Path, vcs: Option<Vcs>, ignored: &[String]) -> Vec<String> {
+    let mut files = project_files(root, vcs, ignored);
+    if vcs == Some(Vcs::Git) {
+        files.extend(
+            crate::git::list_ignored_files(root)
+                .into_iter()
+                .filter(|rel| !workspace::is_ignored(rel, ignored) && !crate::clangd::is_index_path(Path::new(rel))),
+        );
+    }
+    files
 }
 
 fn walk_files(root: &Path, limit: usize, ignored: &[String]) -> Vec<String> {

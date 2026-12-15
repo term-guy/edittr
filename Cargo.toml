@@ -36,6 +36,10 @@ yaml-rust = "0.4.5"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 trash = "5.4.0"
+# The built-in terminal (src/terminal/): escape sequences, screen, scrollback, PTY and ConPTY.
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# Only names types in alacritty_terminal's PTY traits: keep its version.
+polling = "3.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 log = "0.4"

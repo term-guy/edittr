@@ -88,6 +88,16 @@ pub(crate) enum Command {
     Editor(crate::editor::Action),
     Bookmarks,
     AffixLines,
+    ToggleTerminal,
+    NewTerminal,
+    CloseTerminal,
+    ClearTerminal,
+    RunInTerminal,
+    RunTask,
+    RunBuildTask,
+    RerunTask,
+    StopTask,
+    ConfigureTasks,
 }
 
 impl Command {
@@ -234,6 +244,17 @@ impl Entry {
             .map(|shortcut| shortcut.format(&ModifierNames::NAMES, ctx.os().is_mac()))
             .collect::<Vec<_>>()
             .join(" / ")
+    }
+
+    /// [`Self::consume`] while a terminal has the keyboard. Its programs use most Ctrl keys
+    /// themselves, so only these shortcuts work: Cmd on a Mac, Ctrl+Shift elsewhere, and the
+    /// terminal's own.
+    pub(crate) fn consume_in_terminal(&self, input: &mut egui::InputState, mac: bool) -> bool {
+        let own = matches!(self.id, Command::ToggleTerminal | Command::NewTerminal);
+        self.shortcuts()
+            .iter()
+            .filter(|s| own || s.modifiers.command && (mac || s.modifiers.shift))
+            .any(|s| input.consume_shortcut(s))
     }
 
     pub(crate) fn consume(&self, input: &mut egui::InputState) -> bool {
@@ -518,6 +539,24 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(Explorer, "Show Explorer", &[]),
     Entry::new(ShowNotes, "Show Notes", &[]),
     Entry::new(ToggleSidebar, "Toggle sidebar", &[]),
+    Entry::new(
+        ToggleTerminal,
+        "Toggle terminal",
+        &[KeyboardShortcut::new(Modifiers::CTRL, Key::Backtick)],
+    ),
+    Entry::new(
+        NewTerminal,
+        "New terminal",
+        &[KeyboardShortcut::new(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Backtick)],
+    ),
+    Entry::new(CloseTerminal, "Close terminal", &[]),
+    Entry::new(ClearTerminal, "Clear terminal", &[]),
+    Entry::new(RunInTerminal, "Run selection or line in terminal", &[]),
+    Entry::new(RunTask, "Run task…", &[]),
+    Entry::new(RunBuildTask, "Run build task", &[KeyboardShortcut::new(CMD_SHIFT, Key::B)]),
+    Entry::new(RerunTask, "Rerun last task", &[]),
+    Entry::new(StopTask, "Stop task", &[]),
+    Entry::new(ConfigureTasks, "Configure tasks (tasks.json)", &[]),
     Entry::new(SourceControl, "Show source control", &[]),
     Entry::new(NextChange, "Go to next change", &[KeyboardShortcut::new(Modifiers::ALT, Key::F5)]),
     Entry::new(
