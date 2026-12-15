@@ -1,4 +1,4 @@
-use super::{App, Side, Tab, VcsOperation, background, fuzzy_filter, project_files, receive};
+use super::{App, Side, Tab, VcsOperation, background, fuzzy_filter, fuzzy_filter_with_bonus, project_files, receive};
 use crate::commands::{self, COMMANDS, Command};
 use crate::vcs::{Stash, Vcs};
 use crate::{symbols, workspace};
@@ -10,6 +10,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const DEBOUNCE: Duration = Duration::from_millis(150);
+/// More than any difference in length or position: among commands that match equally well
+/// (all start with the query, all contain it, ...), the recently used ones come first.
+const RECENT_COMMAND_BONUS: i64 = 1 << 40;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -69,6 +72,8 @@ pub(super) struct Picker {
     query: String,
     rows: Vec<Row>,
     lower: Vec<String>,
+    /// The first rows are recently used commands, most recent first.
+    recent_count: usize,
     matches: Vec<usize>,
     selected: usize,
     reveal_selected: bool,
@@ -99,6 +104,7 @@ impl Picker {
             query: String::new(),
             rows: Vec::new(),
             lower: Vec::new(),
+            recent_count: 0,
             matches: Vec::new(),
             selected: 0,
             reveal_selected: false,
@@ -121,6 +127,17 @@ impl Picker {
         self.reveal_selected = true;
         self.matches = if matches!(self.mode, Mode::Workspace) {
             (0..self.rows.len()).collect()
+        } else if self.recent_count > 0 && !self.query.trim().is_empty() {
+            fuzzy_filter_with_bonus(
+                &self.lower,
+                &self.query,
+                symbols::LIMIT,
+                Some(self.recent_count),
+                RECENT_COMMAND_BONUS,
+            )
+        } else if matches!(self.mode, Mode::Commands) {
+            // Every command, the recent ones first.
+            fuzzy_filter(&self.lower, &self.query, self.rows.len(), None)
         } else {
             fuzzy_filter(&self.lower, &self.query, symbols::LIMIT, None)
         };
@@ -466,17 +483,24 @@ impl App {
         let mut picker = match cmd {
             Command::Palette => {
                 let mut picker = Picker::new(Mode::Commands);
+                let mut entries: Vec<_> = COMMANDS
+                    .iter()
+                    .filter(|entry| !entry.id.is_stash() || self.vcs == Some(Vcs::Git))
+                    .filter(|entry| {
+                        self.vcs != Some(crate::vcs::Vcs::Svn)
+                            || !matches!(
+                                entry.id,
+                                Command::StageHunk | Command::UnstageHunk | Command::StageSelectedLines | Command::UnstageSelectedLines
+                            )
+                    })
+                    .collect();
+                // Stable: the others keep their order.
+                let recent = |title: &str| self.recent_commands.position(title);
+                entries.sort_by_key(|entry| recent(entry.title).unwrap_or(usize::MAX));
+                picker.recent_count = entries.iter().take_while(|entry| recent(entry.title).is_some()).count();
                 picker.set_rows(
-                    COMMANDS
-                        .iter()
-                        .filter(|entry| !entry.id.is_stash() || self.vcs == Some(Vcs::Git))
-                        .filter(|entry| {
-                            self.vcs != Some(crate::vcs::Vcs::Svn)
-                                || !matches!(
-                                    entry.id,
-                                    Command::StageHunk | Command::UnstageHunk | Command::StageSelectedLines | Command::UnstageSelectedLines
-                                )
-                        })
+                    entries
+                        .into_iter()
                         .map(|entry| Row {
                             title: entry.title.to_owned(),
                             detail: entry.shortcut_text(&self.ctx),
@@ -649,7 +673,10 @@ impl App {
         }
         if !close && let Some(index) = chosen {
             match picker.rows.swap_remove(index).action {
-                Action::Command(cmd) => self.run_command(cmd),
+                Action::Command(cmd) => {
+                    self.recent_commands.record(cmd);
+                    self.run_command(cmd);
+                }
                 Action::Symbol(symbol) => self.reveal_symbol(picker.mode, symbol),
                 Action::Stash(command, stash) => self.select_stash(command, stash),
             }
@@ -683,5 +710,72 @@ impl App {
                 self.push_nav(from);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_lists_recently_used_commands_first() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = crate::settings::SettingsWriter::start();
+        let startup = crate::session::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let titles = |app: &mut App, query: &str| -> Vec<String> {
+            app.start_picker(Command::Palette);
+            let picker = app.picker.as_mut().unwrap();
+            picker.query = query.into();
+            picker.rank();
+            picker.matches.iter().map(|&i| picker.rows[i].title.clone()).collect()
+        };
+        let choose = |app: &mut App, command: Command| {
+            app.start_picker(Command::Palette);
+            app.picker.as_mut().unwrap().query = commands::entry(command).title.into();
+            app.picker.as_mut().unwrap().rank();
+            let events = vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.picker_dialog(ui.ctx()),
+            );
+            output.textures_delta.clear();
+            assert!(app.picker.is_none());
+        };
+        let before = titles(&mut app, "");
+        let (explorer, sidebar) = (
+            commands::entry(Command::Explorer).title,
+            commands::entry(Command::ToggleSidebar).title,
+        );
+        choose(&mut app, Command::Explorer);
+        choose(&mut app, Command::ToggleSidebar);
+
+        let after = titles(&mut app, "");
+        assert_eq!(after[..2], [sidebar, explorer]);
+        // Nothing is lost, and the others keep their order.
+        let others: Vec<_> = before.iter().filter(|t| *t != explorer && *t != sidebar).collect();
+        assert_eq!(after[2..].iter().collect::<Vec<_>>(), others);
+
+        // Recent commands lead equally good matches, but not a better one.
+        assert_eq!(titles(&mut app, &sidebar[..3])[0], sidebar);
+        let find = commands::entry(Command::Find).title;
+        assert_eq!(titles(&mut app, find)[0], find);
+        drop(app);
+        worker.join().unwrap();
     }
 }

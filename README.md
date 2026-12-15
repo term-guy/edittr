@@ -39,7 +39,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 
 ### Navigation
 
-- **Command palette** (`Ctrl/Cmd+Shift+P` or `F1`): every command and setting, fuzzy searched
+- **Command palette** (`Ctrl/Cmd+Shift+P` or `F1`): every command and setting, fuzzy searched, the ones you last ran from it first
 - **Go to file** (`Ctrl/Cmd+P`): searches the files git tracks (or all files outside a repo), closest match first: the exact file name, then names starting with or containing what you typed, then looser matches. Add a line or range to jump there: `main.c:183`, `main.c:183:5`, `main.c:183-190` (also with `–` or `—`), or just `:183` for the current file
 - **Go to symbol** in the file (`Ctrl/Cmd+Shift+O`) or the workspace (`Ctrl/Cmd+T`)
 - **Outline** below the Explorer, following the cursor: symbols grouped into collapsible **Macros**, **Constants**, **Variables**, **Types** and **Functions** (collapsed groups are remembered), or in source order. For C/C++ it lists macros with their values, global and `static` variables, and functions

@@ -575,6 +575,7 @@ pub struct App {
     code_navigation: code_navigation::CodeNavigation,
     /// Recently opened folders, most recent first.
     recent: Vec<PathBuf>,
+    recent_commands: crate::recent_commands::RecentCommands,
     repo: Option<PathBuf>,
     vcs: Option<Vcs>,
     repo_rx: Option<Receiver<Result<DetectedRepo, String>>>,
@@ -753,6 +754,7 @@ impl App {
             ignored_off: Vec::new(),
             code_navigation: code_navigation::CodeNavigation::default(),
             recent: load_recent(),
+            recent_commands: crate::recent_commands::RecentCommands::load(),
             side: Side::Explorer,
             side_open: true,
             tabs: Vec::new(),
@@ -3967,7 +3969,7 @@ impl App {
                     let rerank = q.matched_query.as_deref() != Some(q.query.as_str());
                     if rerank {
                         // `name:183` / `name:183-190`: rank by the name part only.
-                        q.matches = fuzzy_filter(&q.files.lower, name, 200, Some(q.recent_count));
+                        q.matches = fuzzy_filter(&q.files.lower, name, QUICK_OPEN_LIMIT, Some(q.recent_count));
                         q.selected = q.selected.min(q.matches.len().saturating_sub(1));
                         q.matched_query = Some(q.query.clone());
                     }
@@ -4868,8 +4870,9 @@ fn path_row(ui: &mut egui::Ui, path: &str, selected: bool, height: f32) -> egui:
     response
 }
 
-/// `path` if it fits in `width`, else its start + "…" + its end, keeping at least the
-/// whole file name (after the last `/` or `\`) and as much of the start as fits.
+/// `path` if it fits in `width`, else its start + "…" + its end, keeping the whole file
+/// name (after the last `/` or `\`) and as much of the start as fits. A file name too long
+/// by itself loses its own middle, so its start and its extension stay visible.
 fn elide_path_middle(ui: &egui::Ui, path: &str, font: &egui::FontId, width: f32) -> String {
     let fits = |text: &str| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x) <= width;
     if fits(path) {
@@ -4885,6 +4888,23 @@ fn elide_path_middle(ui: &egui::Ui, path: &str, font: &egui::FontId, width: f32)
             .collect()
     };
     let name_len = chars.len() - name_start;
+    if !fits(&with(0, name_len)) {
+        let name = &chars[if name_start == 0 { 0 } else { name_start + 1 }..];
+        let cut = |keep: usize| -> String {
+            let tail = keep / 2;
+            name[..keep - tail]
+                .iter()
+                .chain(std::iter::once(&'…'))
+                .chain(&name[name.len() - tail..])
+                .collect()
+        };
+        let (mut lo, mut hi) = (0, name.len().saturating_sub(1));
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if fits(&cut(mid)) { lo = mid } else { hi = mid - 1 }
+        }
+        return cut(lo);
+    }
     // The longest start that fits beside the whole file name.
     let (mut lo, mut hi) = (0, name_start);
     while lo < hi {
@@ -5486,6 +5506,10 @@ fn subsequence_score(text: &[u8], q: &[u8], name_start: usize) -> Option<i32> {
     None
 }
 
+/// Files listed by "Go to file". The list draws only its visible rows, so this just bounds
+/// the sorting: a low limit hides long file names, which rank below shorter ones.
+const QUICK_OPEN_LIMIT: usize = 10_000;
+
 /// Indices of the best `limit` matches of `query` (case-insensitive) among `lower`
 /// (lowercased paths), best first. Closer matches always win: the exact file name,
 /// then a path ending in the query, a file name starting with it, a file name or path
@@ -5493,6 +5517,13 @@ fn subsequence_score(text: &[u8], q: &[u8], name_start: usize) -> Option<i32> {
 /// With `Some(recent_count)`, the first paths are ordered most recent first.
 /// An empty query shows only those paths. Their bonus favors them within a match tier.
 fn fuzzy_filter(lower: &[String], query: &str, limit: usize, recent_count: Option<usize>) -> Vec<usize> {
+    // Keep the largest bonus below the score step for one extra
+    // character in a prefix or substring match's file name.
+    fuzzy_filter_with_bonus(lower, query, limit, recent_count, 128)
+}
+
+/// [`fuzzy_filter`] where the most recent entry scores `recent_bonus` more, the next one 2 less, ...
+fn fuzzy_filter_with_bonus(lower: &[String], query: &str, limit: usize, recent_count: Option<usize>, recent_bonus: i64) -> Vec<usize> {
     let q_str: String = query.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
     let q = q_str.as_bytes();
     if q.is_empty() {
@@ -5518,7 +5549,13 @@ fn fuzzy_filter(lower: &[String], query: &str, limit: usize, recent_count: Optio
             } else if name.starts_with(q_str.as_str()) {
                 (5, -(name_len * 4096 + len))
             } else if let Some(pos) = name.find(q_str.as_str()) {
-                (4, -((pos as i64) * 65_536 + name_len * 256 + len))
+                // `else.rtc` in `something.else.rtc` starts a word: how far in doesn't matter.
+                let starts_word = !q[0].is_ascii_alphanumeric()
+                    || name
+                        .match_indices(q_str.as_str())
+                        .any(|(i, _)| i > 0 && matches!(name.as_bytes()[i - 1], b'.' | b'_' | b'-' | b' '));
+                let pos = if starts_word { 0 } else { pos as i64 };
+                (4, -(pos * 65_536 + name_len * 256 + len))
             } else if let Some(pos) = f.find(q_str.as_str()) {
                 (3, -((len - pos as i64) * 4096 + len))
             } else if let Some(score) = subsequence_score(name.as_bytes(), q, 0) {
@@ -5528,9 +5565,7 @@ fn fuzzy_filter(lower: &[String], query: &str, limit: usize, recent_count: Optio
                 let score = subsequence_score(f.as_bytes(), q, name_start).unwrap_or(path_score);
                 (1, i64::from(score) * 4096 - len)
             };
-            // Keep the largest bonus below the score step for one extra
-            // character in a prefix or substring match's file name.
-            let bonus = if idx < recent_count { 128 - 2 * idx as i64 } else { 0 };
+            let bonus = if idx < recent_count { recent_bonus - 2 * idx as i64 } else { 0 };
             Some((tier, sub + bonus, idx))
         })
         .collect();
@@ -5565,8 +5600,17 @@ mod tests {
             let shown = elide_path_middle(ui, path, &font, room);
             assert!(shown.starts_with("src/some/") && shown.ends_with("…/widget_file.rs"), "{shown}");
             assert!(width(&shown) <= room);
-            // No room at all: still the whole file name.
-            assert_eq!(elide_path_middle(ui, path, &font, 5.0), "…/widget_file.rs");
+            // A file name too long by itself keeps its start and its extension.
+            let long = "cfg/something.else.component.subsystem.module.feature.variant.revision.target.final.rtc";
+            let room = width("something.else.component.subsystem.module");
+            let shown = elide_path_middle(ui, long, &font, room);
+            assert!(
+                shown.starts_with("something.") && shown.contains('…') && shown.ends_with(".rtc"),
+                "{shown}"
+            );
+            assert!(width(&shown) <= room);
+            // No room at all.
+            assert_eq!(elide_path_middle(ui, path, &font, 0.0), "…");
         });
         output.textures_delta.clear();
     }
@@ -5624,6 +5668,26 @@ mod tests {
         let m = fuzzy_filter(&many, "mod5file9", 200, None);
         assert_eq!(m.len(), 200);
         eprintln!("fuzzy_filter over 100k paths: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        assert_eq!(
+            fuzzy_filter(&many, "rs", super::QUICK_OPEN_LIMIT, None).len(),
+            super::QUICK_OPEN_LIMIT
+        );
+        eprintln!("fuzzy_filter, every path matching: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn fuzzy_filter_keeps_long_dotted_names_among_many_matches() {
+        let long = "cfg/something.else.component.subsystem.module.feature.variant.revision.target.final.rtc";
+        let mut files: Vec<String> = (0..1_000).map(|i| format!("cfg/part_{i}.rtc")).collect();
+        files.push(long.to_owned());
+        for query in ["rtc", ".rtc", "final.rtc", "something.else", "something rtc", "else.rtc"] {
+            let m = super::fuzzy_filter(&files, query, super::QUICK_OPEN_LIMIT, Some(0));
+            assert!(m.contains(&1_000), "{query}: {} matches without the long name", m.len());
+        }
+        // A later word of a long name beats the same letters inside another word.
+        let files = ["a/xfinal.rtc", long].map(String::from);
+        assert_eq!(super::fuzzy_filter(&files, "final.rtc", 10, Some(0)), [1, 0]);
     }
 
     #[test]
