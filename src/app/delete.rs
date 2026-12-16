@@ -130,6 +130,7 @@ impl App {
     }
 
     pub(super) fn explorer_row(&mut self, row: &egui::Response, path: &Path, folder: bool) {
+        row.dnd_set_drag_payload(super::terminals::FileDrag(path.to_owned()));
         if self.explorer_scroll_to.as_deref() == Some(path) {
             row.scroll_to_me(Some(egui::Align::Center));
             self.explorer_scroll_to = None;

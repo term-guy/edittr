@@ -83,6 +83,26 @@ pub(super) fn tab_is_file(tab: &Tab, path: &Path) -> bool {
     }
 }
 
+/// Cover `area` with what dropping there does.
+pub(super) fn drop_hint(ctx: &egui::Context, area: egui::Rect, text: &str) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop")));
+    let visuals = ctx.global_style().visuals.clone();
+    painter.rect_filled(area, 0.0, visuals.extreme_bg_color.gamma_multiply(0.75));
+    painter.rect_stroke(
+        area.shrink(6.0),
+        8.0,
+        egui::Stroke::new(2.0, visuals.selection.stroke.color),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        area.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(20.0),
+        visuals.strong_text_color(),
+    );
+}
+
 impl App {
     /// Closes the soft tab once another tab is shown (in the main editor), and keeps it for
     /// good once its file is edited.
@@ -101,8 +121,11 @@ impl App {
     }
 
     /// Files and folders dragged in from the system's file manager: a hint while they hover,
-    /// then each dropped file opens in a tab and a dropped folder becomes the project.
-    pub(super) fn file_drops(&mut self, ctx: &egui::Context) {
+    /// then each dropped file opens in a tab and a dropped folder becomes the project. Dropped
+    /// on the terminal, their paths are pasted there; so are those of dragged Explorer rows.
+    /// `pointer` finds the pointer, which egui doesn't know during a drag from outside.
+    pub(super) fn file_drops(&mut self, ctx: &egui::Context, pointer: impl FnOnce() -> Option<egui::Pos2>) {
+        self.explorer_drops(ctx);
         let (hovering, dropped) = ctx.input(|i| {
             let paths: Vec<std::path::PathBuf> = i
                 .raw
@@ -113,24 +136,28 @@ impl App {
                 .collect();
             (!i.raw.hovered_files.is_empty(), paths)
         });
+        if !hovering && dropped.is_empty() {
+            return;
+        }
+        let terminal = self.terminals.drop_area().filter(|area| match pointer() {
+            Some(at) => area.contains(at),
+            None => self.terminals.focused(ctx),
+        });
         if hovering {
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop")));
-            let rect = ctx.content_rect();
-            let visuals = ctx.global_style().visuals.clone();
-            painter.rect_filled(rect, 0.0, visuals.extreme_bg_color.gamma_multiply(0.75));
-            painter.rect_stroke(
-                rect.shrink(6.0),
-                8.0,
-                egui::Stroke::new(2.0, visuals.selection.stroke.color),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Drop to open (a folder opens as the project)",
-                egui::FontId::proportional(20.0),
-                visuals.strong_text_color(),
-            );
+            match terminal {
+                Some(area) => drop_hint(ctx, area, "Drop to paste the path"),
+                None => drop_hint(ctx, ctx.content_rect(), "Drop to open (a folder opens as the project)"),
+            }
+            // Moving the pointer doesn't wake the window during such a drag.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if terminal.is_some() {
+            if !dropped.is_empty() {
+                self.drop_in_terminal(&dropped);
+                // The keyboard is still with the program the files come from.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            return;
         }
         let mut folder = None;
         for path in dropped {

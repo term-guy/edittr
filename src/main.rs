@@ -34,6 +34,7 @@ mod makeflags;
 mod markdown;
 mod md_format;
 mod outline;
+mod pointer;
 mod recent_commands;
 mod replace;
 mod reveal;

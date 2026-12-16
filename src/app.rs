@@ -3036,6 +3036,8 @@ impl App {
                         selected || self.explorer_marked.as_ref() == Some(&path),
                         format!("{caret} {folder} {name}"),
                     );
+                    // A click opens, a press that moves drags (into the terminal).
+                    let row = row.interact(egui::Sense::click_and_drag());
                     self.explorer_row(&row, &path, is_dir);
                     if row.clicked() {
                         if expanded {
@@ -3078,6 +3080,7 @@ impl App {
                         text = text.strong();
                     }
                     let row = ui.selectable_label(selected || (active && self.explorer_selection.is_none()), text);
+                    let row = row.interact(egui::Sense::click_and_drag());
                     self.explorer_row(&row, &path, is_dir);
                     if row.clicked() {
                         *open = Some(path.clone());
@@ -4279,7 +4282,7 @@ impl eframe::App for App {
             return;
         }
         self.poll_background(&ctx);
-        self.file_drops(&ctx);
+        self.file_drops(&ctx, || crate::pointer::position(frame, &ctx));
         self.notes_key_shortcuts(&ctx);
         self.explorer_rename_shortcut(&ctx);
         self.begin_explorer_input(&ctx);

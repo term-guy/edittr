@@ -1,9 +1,11 @@
 //! The terminal panel below the editor: shells and running tasks in tabs.
 
+use super::file_open::drop_hint;
 use super::{App, Tab, all_project_files, background};
 use crate::icons as ic;
 use crate::terminal::links::Link;
 use crate::terminal::{Launch, Terminal, resolve_path, view};
+use crate::workspace;
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -24,7 +26,12 @@ pub(super) struct Terminals {
     previous_focus: Option<egui::Id>,
     /// A clicked file that is being looked for in the project.
     finding: Option<Finding>,
+    /// Where the panel was drawn in the last frame, if it was.
+    area: Option<egui::Rect>,
 }
+
+/// An Explorer row that is being dragged.
+pub(super) struct FileDrag(pub(super) PathBuf);
 
 struct Finding {
     root: PathBuf,
@@ -121,6 +128,11 @@ impl Terminals {
     pub(super) fn active(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.active)
     }
+
+    /// Where dropped files go to the active terminal: nowhere once its program has ended.
+    pub(super) fn drop_area(&self) -> Option<egui::Rect> {
+        self.area.filter(|_| self.active().is_some_and(|tab| tab.term.running()))
+    }
 }
 
 impl App {
@@ -141,6 +153,34 @@ impl App {
                 self.message = format!("Terminal: {err}");
                 None
             }
+        }
+    }
+
+    /// Paste the paths in the active terminal, and type on there.
+    pub(super) fn drop_in_terminal(&mut self, paths: &[PathBuf]) {
+        let Some(tab) = self.terminals.active() else { return };
+        let id = tab.id;
+        for path in paths {
+            // One paste each: opencode and Claude Code attach an image when that is all of it.
+            let path = quote_path(&workspace::plain_path(path).to_string_lossy(), cfg!(windows));
+            tab.term.paste(&format!("{path} "));
+        }
+        self.terminals.reveal(&self.ctx, id, true);
+    }
+
+    /// Explorer rows dragged to the terminal.
+    pub(super) fn explorer_drops(&mut self, ctx: &egui::Context) {
+        if !egui::DragAndDrop::has_payload_of_type::<FileDrag>(ctx) {
+            return;
+        }
+        let Some(area) = self.terminals.drop_area() else { return };
+        if !ctx.pointer_interact_pos().is_some_and(|at| area.contains(at)) {
+            return;
+        }
+        if !ctx.input(|i| i.pointer.any_released()) {
+            drop_hint(ctx, area, "Drop to paste the path");
+        } else if let Some(dragged) = egui::DragAndDrop::take_payload::<FileDrag>(ctx) {
+            self.drop_in_terminal(std::slice::from_ref(&dragged.0));
         }
     }
 
@@ -303,6 +343,7 @@ impl App {
     }
 
     pub(super) fn terminal_panel(&mut self, ui: &mut egui::Ui) {
+        self.terminals.area = None;
         if !self.terminals.open || self.terminals.tabs.is_empty() {
             return;
         }
@@ -311,7 +352,7 @@ impl App {
         let max = (ui.available_height() - 80.0).max(90.0);
         let mut action = None;
         let mut out = view::Output::default();
-        egui::Panel::bottom("terminal")
+        let panel = egui::Panel::bottom("terminal")
             .resizable(true)
             .default_size(260.0)
             .size_range(90.0..=max)
@@ -322,6 +363,7 @@ impl App {
                 let tab = &mut self.terminals.tabs[active];
                 out = view::show(ui, &mut tab.term, widget_id(tab.id), &colors, take_focus);
             });
+        self.terminals.area = Some(panel.response.rect);
         match out.open {
             Some(Link::Url(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
             Some(Link::File { path, line, col }) => {
@@ -472,6 +514,44 @@ fn windows_shell() -> (String, Vec<String>) {
     )
 }
 
+/// `path` as one word for the shell (PowerShell on `windows`). Other systems get backslashes
+/// rather than quotes, as their own terminals do: programs that take dropped files expect that.
+fn quote_path(path: &str, windows: bool) -> String {
+    let plain = |c: char| !c.is_ascii() || c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    if windows {
+        return if path.chars().all(|c| c != ',' && c != '@' && plain(c) || c == '\\') {
+            path.to_owned()
+        } else if path.contains(['$', '`']) {
+            format!("'{}'", path.replace('\'', "''"))
+        } else {
+            format!("\"{path}\"")
+        };
+    }
+    if path.chars().any(char::is_control) {
+        // A line break would run the command, also escaped with a backslash.
+        let mut text = String::from("$'");
+        for c in path.chars() {
+            match c {
+                '\'' | '\\' => text.extend(['\\', c]),
+                c if c.is_control() => {
+                    let mut utf8 = [0; 4];
+                    text.extend(c.encode_utf8(&mut utf8).bytes().map(|b| format!("\\{b:03o}")));
+                }
+                c => text.push(c),
+            }
+        }
+        return text + "'";
+    }
+    let mut text = String::with_capacity(path.len());
+    for c in path.chars() {
+        if !plain(c) {
+            text.push('\\');
+        }
+        text.push(c);
+    }
+    text
+}
+
 fn shell_name() -> String {
     if cfg!(windows) {
         return "PowerShell".to_owned();
@@ -490,6 +570,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropped_paths_are_one_word() {
+        assert_eq!(quote_path("/a/b-c_1.rs", false), "/a/b-c_1.rs");
+        assert_eq!(quote_path("/a b/it's (1).png", false), r"/a\ b/it\'s\ \(1\).png");
+        assert_eq!(quote_path("/é/日本.txt", false), "/é/日本.txt");
+        assert_eq!(quote_path("/a\nrm -rf 'x'\u{1b}", false), r"$'/a\012rm -rf \'x\'\033'");
+        assert_eq!(quote_path(r"C:\a\b.rs", true), r"C:\a\b.rs");
+        assert_eq!(quote_path(r"C:\My Files\it's.rs", true), r#""C:\My Files\it's.rs""#);
+        assert_eq!(quote_path(r"C:\$x\it's.rs", true), r"'C:\$x\it''s.rs'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_reads_dropped_paths_unchanged() {
+        for path in ["/a b/it's (1) & $HOME `x` \"q\" #~*?[]{}!;<>|^\\.png", "/a\nb\t\u{85}\\'c"] {
+            let shell = if path.contains('\n') { "bash" } else { "sh" };
+            let script = format!("printf %s {}", quote_path(path, false));
+            let out = std::process::Command::new(shell).args(["-c", &script]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), path);
+        }
+    }
+
+    #[test]
     fn finds_project_files_by_the_end_of_their_path() {
         let files = || {
             ["fw/Source/test.c", "fw/Source/mytest.c", "lib/test.c", "README.md"]
@@ -502,5 +604,122 @@ mod tests {
         assert_eq!(files_ending_with(files(), "source/Test.c"), ["fw/Source/test.c"]);
         assert_eq!(files_ending_with(files(), "readme.md"), ["README.md"]);
         assert!(files_ending_with(files(), "est.c").is_empty());
+    }
+
+    #[derive(Debug)]
+    struct Dropped(PathBuf);
+
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("not needed".into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_dropped_on_the_terminal_are_pasted_and_elsewhere_opened() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = super::super::SettingsWriter::start();
+        let startup = super::super::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let dir = std::env::temp_dir().join(format!("edittr drop {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "text").unwrap();
+        // Marked pastes, each shown as <path >.
+        let script = "stty -echo -icanon; printf '\\033[?2004hready'; exec sed -l 's/x/x/'";
+        let start = |script: &str| {
+            let command = Some(("/bin/sh".to_owned(), vec!["-c".to_owned(), script.to_owned()]));
+            let launch = Launch {
+                command,
+                cwd: std::env::temp_dir(),
+                ..Default::default()
+            };
+            Terminal::start(&ctx, launch).unwrap()
+        };
+        let id = app.terminals.add("test".into(), None, start(script), None);
+        app.terminals.reveal(&ctx, id, false);
+
+        let frame = |app: &mut App, dropped: &[&Path], at: Option<egui::Pos2>, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0))),
+                dropped_files: dropped
+                    .iter()
+                    .map(|path| std::sync::Arc::new(Dropped(path.to_path_buf())) as _)
+                    .collect(),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.poll_terminals();
+                app.file_drops(&ctx, || at);
+                app.terminal_panel(ui);
+            });
+            output.textures_delta.clear();
+        };
+        let text = |app: &App| app.terminals.active().unwrap().term.text();
+        let wait = |app: &mut App, frame: &mut dyn FnMut(&mut App), done: &dyn Fn(&App) -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < until, "{}", text(app));
+                frame(app);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
+            text(app).contains("ready")
+        });
+        let area = app.terminals.drop_area().unwrap();
+        let (inside, outside) = (Some(area.center()), Some(egui::pos2(400.0, 20.0)));
+
+        frame(&mut app, &[&file, &dir], inside, vec![]);
+        assert!(app.open_jobs.is_empty() && app.tabs.is_empty() && app.root.is_none());
+        frame(&mut app, &[], None, vec![]);
+        assert!(app.terminals.focused(&ctx));
+        // sed prints the line once it is complete.
+        app.terminals.active().unwrap().term.input("\n");
+        let pasted = quote_path(&dir.to_string_lossy(), false);
+        let both = format!("{pasted}/a.txt ");
+        wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
+            text(app).contains(&both) && text(app).matches(&pasted).count() == 2
+        });
+
+        // An Explorer row let go over the terminal, then one let go elsewhere.
+        for (at, count) in [(inside, 3), (outside, 3)] {
+            let pos = at.unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, &[], None, vec![egui::Event::PointerMoved(pos), button(true)]);
+            egui::DragAndDrop::set_payload(&ctx, FileDrag(dir.clone()));
+            frame(&mut app, &[], None, vec![button(false)]);
+            assert!(!egui::DragAndDrop::has_payload_of_type::<FileDrag>(&ctx));
+            app.terminals.active().unwrap().term.input("\n");
+            wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
+                text(app).matches(&pasted).count() == count
+            });
+        }
+
+        frame(&mut app, &[&file], outside, vec![]);
+        assert!(!app.open_jobs.is_empty());
+        // Once the program ended, files dropped there open as well.
+        app.stop_terminal(id);
+        assert!(app.terminals.drop_area().is_none());
+        drop(app);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
