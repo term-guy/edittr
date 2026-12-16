@@ -405,8 +405,9 @@ impl Tour {
                 app.run_build_task();
             }
             "source-control" => {
-                app.close_terminal();
-                app.close_terminal();
+                while let Some(id) = app.terminals.active().map(|tab| tab.id) {
+                    app.terminals.close(&app.ctx.clone(), id);
+                }
                 app.picker = None;
                 app.side = Side::Changes;
                 app.settings.changes_tree = false;

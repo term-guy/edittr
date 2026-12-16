@@ -819,6 +819,19 @@ mod tests {
     }
 
     #[test]
+    fn output_right_before_the_end_shows_also_when_the_screen_was_busy() {
+        let mut h = Harness::new("read line; echo last words");
+        h.frame(vec![]);
+        {
+            let _busy = h.term.term.lock();
+            h.term.write("\r");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        h.wait("output", |h| h.term.text().contains("last words"));
+        h.wait("exit code", |h| h.term.exit_code() == Some(Some(0)));
+    }
+
+    #[test]
     fn the_program_sees_the_size_of_the_view() {
         let mut h = Harness::new("read line; stty size");
         h.frame(vec![key(Key::Enter)]);
@@ -910,6 +923,25 @@ mod tests {
         assert_eq!(h.term.current_dir(), std::fs::canonicalize("/usr/bin").ok());
         h.term.stop();
         assert_eq!(h.term.current_dir(), None);
+    }
+
+    #[test]
+    fn knows_whether_a_command_runs_in_the_shell() {
+        // The user's shell, on macOS behind `login`, and one that is started directly.
+        for command in [None, Some(("/bin/sh".to_owned(), vec!["-i".to_owned()]))] {
+            let mut h = Harness::new("");
+            let launch = Launch {
+                command,
+                cwd: std::env::temp_dir(),
+                ..Default::default()
+            };
+            h.term = Terminal::start(&h.ctx, launch).unwrap();
+            h.term.run_line("echo ready; sleep 30".into());
+            h.wait("command", |h| h.term.command().as_deref() == Some("sleep"));
+            h.term.write("\x03");
+            h.wait("prompt", |h| h.term.command().is_none());
+            assert!(h.term.running());
+        }
     }
 
     #[test]

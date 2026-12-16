@@ -1,6 +1,7 @@
 //! The built-in terminal: a program in a pseudoterminal and its screen. `alacritty_terminal`
 //! reads and writes the PTY on its own thread; the UI only draws the screen (`view.rs`).
 
+mod front;
 pub(crate) mod keys;
 mod lines;
 pub(crate) mod links;
@@ -62,6 +63,8 @@ pub(crate) struct Terminal {
     /// The PTY, to ask which program is in front.
     #[cfg(unix)]
     pty: Option<std::fs::File>,
+    /// The process that was started.
+    pid: u32,
 }
 
 /// Passes the terminal's events on to the UI. Its methods run on the PTY thread.
@@ -104,7 +107,16 @@ struct Tee {
 
 impl Read for Tee {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.pty.reader().read(buf)?;
+        let read = self.pty.reader().read(buf);
+        // Linux reports the end of the program as an error, on which the PTY thread drops what it
+        // has read but not shown yet (the screen was locked): its last output. Nothing more to
+        // read keeps that, and the program's exit is reported separately.
+        #[cfg(target_os = "linux")]
+        let read = read.map_err(|err| match err.raw_os_error() {
+            Some(libc::EIO) => io::ErrorKind::WouldBlock.into(),
+            _ => err,
+        });
+        let n = read?;
         if let Some(lines) = &mut self.lines {
             lines.feed(&buf[..n]);
         }
@@ -219,7 +231,9 @@ impl Terminal {
         };
         let pty = tty::new(&options, window_size(size), 0).map_err(|err| format!("Could not start the terminal: {err}"))?;
         #[cfg(unix)]
-        let pty_file = pty.file().try_clone().ok();
+        let (pty_file, pid) = (pty.file().try_clone().ok(), pty.child().id());
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map_or(0, |pid| pid.get());
         let (tx, events) = channel();
         let visible = Arc::new(AtomicBool::new(true));
         let proxy = Proxy {
@@ -262,6 +276,7 @@ impl Terminal {
             view: view::State::default(),
             #[cfg(unix)]
             pty: pty_file,
+            pid,
         })
     }
 
@@ -368,13 +383,26 @@ impl Terminal {
     /// The folder the program in front (usually the shell) is in now, when the system tells.
     pub(crate) fn current_dir(&self) -> Option<PathBuf> {
         #[cfg(unix)]
-        if self.running() {
-            use std::os::fd::AsRawFd;
-            // SAFETY: the file keeps the descriptor open.
-            let pid = unsafe { libc::tcgetpgrp(self.pty.as_ref()?.as_raw_fd()) };
-            return if pid > 0 { process_dir(pid) } else { None };
-        }
+        return self.front_group().filter(|pid| *pid > 0).and_then(process_dir);
+        #[cfg(not(unix))]
         None
+    }
+
+    /// The process group in front.
+    #[cfg(unix)]
+    fn front_group(&self) -> Option<i32> {
+        use std::os::fd::AsRawFd;
+        let pty = self.pty.as_ref().filter(|_| self.running())?;
+        // SAFETY: the file keeps the descriptor open.
+        Some(unsafe { libc::tcgetpgrp(pty.as_raw_fd()) })
+    }
+
+    /// The name of the command that runs in this shell. `None`: it waits for one, or has ended.
+    pub(crate) fn command(&self) -> Option<String> {
+        #[cfg(unix)]
+        return front::program(self.pid as i32, self.front_group()?);
+        #[cfg(windows)]
+        return (self.running() && self.pid != 0).then(|| front::program(self.pid)).flatten();
     }
 
     pub(crate) fn mode(&self) -> TermMode {

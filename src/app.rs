@@ -535,6 +535,8 @@ enum Confirm {
     /// Stage (true) or unstage a folder (path, number of files).
     StageFolder(String, usize, bool),
     DropStash(Box<vcs::Stash>),
+    /// Close a terminal (its id) in which a program (its name) still runs.
+    CloseTerminal(u64, String),
     /// The window is closing with unsaved changes.
     Quit,
 }
@@ -4197,12 +4199,16 @@ impl App {
                     format!("{} {files} in {path}/?", if *stage { "Stage" } else { "Unstage" })
                 }
                 Confirm::DropStash(entry) => format!("Drop {}?\nThis cannot be undone.", entry.title()),
+                Confirm::CloseTerminal(_, program) => {
+                    format!("{program} is still running in this terminal.\nClose the terminal and end it?")
+                }
             };
             let button = match c {
                 Confirm::StageFolder(_, _, true) => "Stage",
                 Confirm::StageFolder(_, _, false) => "Unstage",
                 Confirm::Quit => "Quit without saving",
                 Confirm::DropStash(_) => "Drop",
+                Confirm::CloseTerminal(..) => "Close terminal",
                 Confirm::CloseTabs(_)
                 | Confirm::ReopenEncoding(..)
                 | Confirm::SwitchWorkspace(_)
@@ -4224,7 +4230,10 @@ impl App {
             });
             if let Some(yes) = answer {
                 let c = self.confirm.take().unwrap();
-                if yes {
+                if !yes && let Confirm::CloseTerminal(id, _) = c {
+                    // Back to the program.
+                    self.terminals.reveal(ctx, id, true);
+                } else if yes {
                     match c {
                         Confirm::CloseTabs(idx) => self.close_tabs(idx, true),
                         Confirm::ReopenEncoding(id, encoding, _) => self.start_reopen_with_encoding(id, encoding),
@@ -4244,6 +4253,7 @@ impl App {
                         }
                         Confirm::StageFolder(path, _, stage) => self.stage_change(Some(path), stage),
                         Confirm::DropStash(entry) => self.run_stash_action(*entry, vcs::StashAction::Drop),
+                        Confirm::CloseTerminal(id, _) => self.terminals.close(ctx, id),
                         Confirm::Quit => {
                             self.quit_confirmed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

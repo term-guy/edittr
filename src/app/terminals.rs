@@ -1,7 +1,7 @@
 //! The terminal panel below the editor: shells and running tasks in tabs.
 
 use super::file_open::drop_hint;
-use super::{App, Tab, all_project_files, background};
+use super::{App, Confirm, Tab, all_project_files, background};
 use crate::icons as ic;
 use crate::terminal::links::Link;
 use crate::terminal::{Launch, Terminal, resolve_path, view};
@@ -215,7 +215,19 @@ impl App {
 
     pub(super) fn close_terminal(&mut self) {
         if let Some(id) = self.terminals.active().map(|tab| tab.id) {
-            self.terminals.close(&self.ctx, id);
+            self.request_close_terminal(id);
+        }
+    }
+
+    /// Close a terminal, but ask first while a command or its task runs in it.
+    fn request_close_terminal(&mut self, id: u64) {
+        match self.terminals.get(id).and_then(TerminalTab::busy) {
+            Some(program) => {
+                // Keys go to the dialog, not to the program.
+                self.ctx.memory_mut(|m| m.surrender_focus(widget_id(id)));
+                self.confirm = Some(Confirm::CloseTerminal(id, program));
+            }
+            None => self.terminals.close(&self.ctx, id),
         }
     }
 
@@ -374,7 +386,7 @@ impl App {
         let ctx = ui.ctx().clone();
         match action {
             Some(Action::Select(id)) => self.terminals.reveal(&ctx, id, true),
-            Some(Action::Close(id)) => self.terminals.close(&ctx, id),
+            Some(Action::Close(id)) => self.request_close_terminal(id),
             Some(Action::New) => {
                 self.new_terminal();
             }
@@ -457,6 +469,14 @@ fn header(ui: &mut egui::Ui, terminals: &Terminals) -> Option<Action> {
 }
 
 impl TerminalTab {
+    /// What would end with this terminal: its task, or the command that runs in its shell.
+    fn busy(&self) -> Option<String> {
+        match &self.task {
+            Some(task) => self.term.running().then(|| format!("Task “{task}”")),
+            None => self.term.command(),
+        }
+    }
+
     fn title(&self) -> String {
         match &self.term.title {
             Some(title) if self.task.is_none() => title.trim().to_owned(),
@@ -606,9 +626,11 @@ mod tests {
         assert!(files_ending_with(files(), "est.c").is_empty());
     }
 
+    #[cfg(unix)]
     #[derive(Debug)]
     struct Dropped(PathBuf);
 
+    #[cfg(unix)]
     impl egui::DroppedFile for Dropped {
         fn path(&self) -> &Path {
             &self.0
@@ -620,9 +642,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn files_dropped_on_the_terminal_are_pasted_and_elsewhere_opened() {
-        let ctx = egui::Context::default();
+    fn test_app(ctx: &egui::Context) -> (App, std::thread::JoinHandle<()>) {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let (writer, worker) = super::super::SettingsWriter::start();
         let startup = super::super::Startup {
@@ -631,23 +651,128 @@ mod tests {
             restore: false,
             window: Default::default(),
         };
-        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        (App::new(&cc, startup, Default::default(), writer, None), worker)
+    }
+
+    #[cfg(unix)]
+    fn start(ctx: &egui::Context, args: &[&str]) -> Terminal {
+        let launch = Launch {
+            command: Some(("/bin/sh".to_owned(), args.iter().map(|arg| arg.to_string()).collect())),
+            cwd: std::env::temp_dir(),
+            ..Default::default()
+        };
+        Terminal::start(ctx, launch).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_terminal_asks_while_a_command_or_task_runs() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let frame = |app: &mut App, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.poll_terminals();
+                app.terminal_panel(ui);
+                app.dialogs(&ctx);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let wait = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < until, "{what}");
+                frame(app, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let click = |app: &mut App, text: &str| {
+            let output = frame(app, vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.pos + egui::vec2(3.0, 3.0)),
+                _ => None,
+            });
+            let pos = pos.unwrap_or_else(|| panic!("no {text}"));
+            frame(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let event = Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(app, vec![event]);
+            }
+        };
+        let escape = || Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+
+        // At the prompt: closes right away.
+        let id = app.terminals.add("sh".into(), None, start(&ctx, &["-i"]), None);
+        app.terminals.reveal(&ctx, id, true);
+        frame(&mut app, vec![]);
+        app.close_terminal();
+        assert!(app.terminals.tabs.is_empty() && app.confirm.is_none());
+
+        let id = app.terminals.add("sh".into(), None, start(&ctx, &["-i"]), None);
+        app.terminals.reveal(&ctx, id, true);
+        app.terminals.tabs[0].term.run_line("cat -v".into());
+        wait(&mut app, "command", &|app| app.terminals.tabs[0].term.command().is_some());
+        app.close_terminal();
+        assert!(matches!(&app.confirm, Some(Confirm::CloseTerminal(tab, name)) if *tab == id && name == "cat"));
+        // Keys are for the dialog: Escape keeps the terminal, and none reach the program.
+        frame(&mut app, vec![Event::Text("typed".into())]);
+        frame(&mut app, vec![escape()]);
+        assert!(app.confirm.is_none() && app.terminals.tabs.len() == 1);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.terminals.focused(&ctx));
+        frame(&mut app, vec![Event::Text("after".into())]);
+        wait(&mut app, "echo", &|app| app.terminals.tabs[0].term.text().contains("after"));
+        let text = app.terminals.tabs[0].term.text();
+        assert!(!text.contains("typed") && !text.contains("^["), "{text}");
+        app.close_terminal();
+        click(&mut app, "Close terminal");
+        assert!(app.confirm.is_none() && app.terminals.tabs.is_empty() && !app.terminals.open);
+
+        // A task asks until it has ended.
+        let task = start(&ctx, &["-c", "read line"]);
+        let id = app.terminals.add("build".into(), Some("build".into()), task, None);
+        app.terminals.reveal(&ctx, id, false);
+        app.close_terminal();
+        assert!(matches!(app.confirm.take(), Some(Confirm::CloseTerminal(..))));
+        app.terminals.tabs[0].term.write("\r");
+        wait(&mut app, "end", &|app| !app.terminals.tabs[0].term.running());
+        app.close_terminal();
+        assert!(app.terminals.tabs.is_empty() && app.confirm.is_none());
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_dropped_on_the_terminal_are_pasted_and_elsewhere_opened() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
         let dir = std::env::temp_dir().join(format!("edittr drop {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "text").unwrap();
-        // Marked pastes, each shown as <path >.
-        let script = "stty -echo -icanon; printf '\\033[?2004hready'; exec sed -l 's/x/x/'";
-        let start = |script: &str| {
-            let command = Some(("/bin/sh".to_owned(), vec!["-c".to_owned(), script.to_owned()]));
-            let launch = Launch {
-                command,
-                cwd: std::env::temp_dir(),
-                ..Default::default()
-            };
-            Terminal::start(&ctx, launch).unwrap()
-        };
-        let id = app.terminals.add("test".into(), None, start(script), None);
+        // Shows what it gets, and only that.
+        let script = "stty -echo -icanon; printf '\\033[?2004hready'; exec cat";
+        let term = start(&ctx, &["-c", script]);
+        let id = app.terminals.add("test".into(), None, term, None);
         app.terminals.reveal(&ctx, id, false);
 
         let frame = |app: &mut App, dropped: &[&Path], at: Option<egui::Pos2>, events: Vec<egui::Event>| {
@@ -686,8 +811,6 @@ mod tests {
         assert!(app.open_jobs.is_empty() && app.tabs.is_empty() && app.root.is_none());
         frame(&mut app, &[], None, vec![]);
         assert!(app.terminals.focused(&ctx));
-        // sed prints the line once it is complete.
-        app.terminals.active().unwrap().term.input("\n");
         let pasted = quote_path(&dir.to_string_lossy(), false);
         let both = format!("{pasted}/a.txt ");
         wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
@@ -707,7 +830,6 @@ mod tests {
             egui::DragAndDrop::set_payload(&ctx, FileDrag(dir.clone()));
             frame(&mut app, &[], None, vec![button(false)]);
             assert!(!egui::DragAndDrop::has_payload_of_type::<FileDrag>(&ctx));
-            app.terminals.active().unwrap().term.input("\n");
             wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
                 text(app).matches(&pasted).count() == count
             });
