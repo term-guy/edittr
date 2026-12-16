@@ -423,6 +423,42 @@ pub enum CommitRef {
     Other(String),
 }
 
+impl CommitRef {
+    /// The local name of a branch on origin: both are the same branch, which may have commits
+    /// on one side only. Branches of other remotes are somebody else's.
+    pub fn on_origin(&self) -> Option<&str> {
+        match self {
+            Self::Remote(name) => name.strip_prefix("origin/"),
+            _ => None,
+        }
+    }
+}
+
+impl Commit {
+    /// Origin's copy of a branch is at the same commit as the local one.
+    pub fn is_synced(&self, reference: &CommitRef) -> bool {
+        let name = match reference {
+            CommitRef::Local { name, .. } => name,
+            _ => match reference.on_origin() {
+                Some(name) => name,
+                None => return false,
+            },
+        };
+        let local = |r: &CommitRef| matches!(r, CommitRef::Local { name: local, .. } if local == name);
+        self.refs.iter().any(local) && self.refs.iter().any(|r| r.on_origin() == Some(name))
+    }
+
+    /// The branches and tags, with one entry for a branch that is at the same commit on origin.
+    pub fn labels(&self) -> impl Iterator<Item = &CommitRef> {
+        self.refs.iter().filter(|reference| match reference {
+            CommitRef::Remote(_) => !self.is_synced(reference),
+            // The remote's default branch has a label of its own.
+            CommitRef::Other(name) => !name.ends_with("/HEAD"),
+            _ => true,
+        })
+    }
+}
+
 fn parse_ref(decoration: &str) -> Option<CommitRef> {
     if decoration == "HEAD" {
         return Some(CommitRef::Head);
@@ -479,6 +515,14 @@ fn branch_tips(output: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
+/// The same branch on origin, or the local one of a branch on origin (full ref names).
+pub fn same_branch(reference: &[u8]) -> Option<Vec<u8>> {
+    const LOCAL: &[u8] = b"refs/heads/";
+    const ORIGIN: &[u8] = b"refs/remotes/origin/";
+    let other = |from: &[u8], to: &[u8]| reference.strip_prefix(from).map(|name| [to, name].concat());
+    other(LOCAL, ORIGIN).or_else(|| other(ORIGIN, LOCAL))
+}
+
 pub fn branch_refs(repo: &Path) -> Result<Vec<Vec<u8>>, String> {
     Ok(branch_tips(&history_refs(repo)?).map(|(name, _)| name.to_vec()).collect())
 }
@@ -495,7 +539,8 @@ pub fn log_filtered(repo: &Path, limit: usize, filter: &mut HistoryFilter) -> Re
         let output = history_refs(repo)?;
         let mut existing = BTreeSet::new();
         for (name, hash) in branch_tips(&output) {
-            if picked.contains(name) {
+            // Both sides of a branch, also when one of them appeared since.
+            if picked.contains(name) || same_branch(name).is_some_and(|other| picked.contains(&other)) {
                 existing.insert(name.to_vec());
                 tips.extend_from_slice(hash);
                 tips.push(b'\n');
@@ -530,7 +575,14 @@ pub fn log_filtered(repo: &Path, limit: usize, filter: &mut HistoryFilter) -> Re
             run(repo, &args)?
         }
         HistoryFilter::Current => {
-            args.extend(["--ignore-missing", "--end-of-options", "HEAD", "--"]);
+            args.extend(["--ignore-missing", "--end-of-options", "HEAD"]);
+            // With what origin has that isn't pulled yet. A detached HEAD has no branch.
+            let branch = run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]).unwrap_or_default();
+            let origin = format!("refs/remotes/origin/{}", branch.trim_end());
+            if !branch.is_empty() {
+                args.push(&origin);
+            }
+            args.push("--");
             run(repo, &args)?
         }
         HistoryFilter::Picked(_) => {
@@ -592,22 +644,44 @@ impl ResetMode {
 #[derive(Clone, Debug)]
 pub enum HistoryAction {
     Checkout(String),
-    Track { local: String, remote: String },
+    Track {
+        local: String,
+        remote: String,
+    },
+    /// Check out the local branch and bring it up to date with origin's.
+    Update(String),
     Detach(String),
-    CreateBranch { name: String, hash: String, checkout: bool },
-    Reset { branch: String, hash: String, mode: ResetMode },
+    CreateBranch {
+        name: String,
+        hash: String,
+        checkout: bool,
+    },
+    Reset {
+        branch: String,
+        hash: String,
+        mode: ResetMode,
+    },
     CherryPick(String),
     Revert(String),
-    Merge { branch: String, source: String },
-    CreateTag { name: String, hash: String },
-    DeleteBranch { name: String, force: bool },
+    Merge {
+        branch: String,
+        source: String,
+    },
+    CreateTag {
+        name: String,
+        hash: String,
+    },
+    DeleteBranch {
+        name: String,
+        force: bool,
+    },
     DeleteTag(String),
 }
 
 impl HistoryAction {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Checkout(_) | Self::Track { .. } | Self::Detach(_) => "Checkout",
+            Self::Checkout(_) | Self::Track { .. } | Self::Update(_) | Self::Detach(_) => "Checkout",
             Self::CreateBranch { .. } => "Create branch",
             Self::Reset { .. } => "Reset",
             Self::CherryPick(_) => "Cherry-pick",
@@ -621,7 +695,7 @@ impl HistoryAction {
 
     fn args(&self) -> Vec<&str> {
         match self {
-            Self::Checkout(name) => vec!["switch", "--no-guess", "--", name],
+            Self::Checkout(name) | Self::Update(name) => vec!["switch", "--no-guess", "--", name],
             Self::Track { local, remote } => vec!["switch", "--track", "-c", local, "--", remote],
             Self::Detach(hash) => vec!["switch", "--detach", "--", hash],
             Self::CreateBranch {
@@ -659,24 +733,41 @@ impl HistoryAction {
             return Err(format!("The current branch changed. Check out {branch} and try again."));
         }
 
-        // Git prints conflict paths on stdout and recovery hints on stderr.
-        let output = run_raw(repo, &self.args()).map_err(|e| format!("failed to run git: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if output.status.success() {
-            return Ok(stdout.into_owned());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = [stdout.trim(), stderr.trim()]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        Err(if message.is_empty() {
-            format!("git exited with {}", output.status)
+        let done = run_action(repo, &self.args())?;
+        let Self::Update(name) = self else { return Ok(done) };
+        let (local, origin) = (format!("refs/heads/{name}"), format!("refs/remotes/origin/{name}"));
+        let contains = |newer: &str, older: &str| run(repo, &["merge-base", "--is-ancestor", older, newer]).is_ok();
+        if contains(&origin, &local) {
+            run_action(repo, &["merge", "--ff-only", "--", &origin])?;
+            Ok(format!("{name} is up to date with origin/{name}"))
+        } else if contains(&local, &origin) {
+            Ok(format!("Checked out {name}, which has commits that aren't on origin yet"))
         } else {
-            message
-        })
+            Ok(format!(
+                "Checked out {name}. It and origin/{name} have diverged: merge origin/{name} to combine them"
+            ))
+        }
     }
+}
+
+fn run_action(repo: &Path, args: &[&str]) -> Result<String, String> {
+    // Git prints conflict paths on stdout and recovery hints on stderr.
+    let output = run_raw(repo, args).map_err(|e| format!("failed to run git: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        return Ok(stdout.into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(if message.is_empty() {
+        format!("git exited with {}", output.status)
+    } else {
+        message
+    })
 }
 
 #[cfg(test)]

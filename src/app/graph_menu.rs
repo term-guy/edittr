@@ -46,13 +46,13 @@ impl RowAction {
         })
     }
 
-    fn name_ref(commit: &Commit, branch: bool) -> Self {
+    fn name_ref(commit: &Commit, branch: bool, checkout: bool) -> Self {
         Self::Prompt(GraphDialog::NameRef {
             hash: commit.hash.clone(),
             short_hash: commit.short_hash.clone(),
             name: String::new(),
             branch,
-            checkout: false,
+            checkout,
         })
     }
 }
@@ -88,7 +88,7 @@ impl GraphMenu<'_> {
                 copy(ui, "Copy commit hash", &commit.hash);
                 copy(ui, "Copy short hash", &commit.short_hash);
                 copy(ui, "Copy commit message", &commit.message);
-                for reference in &commit.refs {
+                for reference in commit.labels() {
                     match reference {
                         CommitRef::Local { name, .. } | CommitRef::Remote(name) => copy(ui, format!("Copy branch name {name}"), name),
                         CommitRef::Tag(name) => copy(ui, format!("Copy tag name {name}"), name),
@@ -114,7 +114,8 @@ impl GraphMenu<'_> {
         self.branches.iter().find(|name| **name == self.status.branch).map(String::as_str)
     }
 
-    fn checkout(&self, ui: &mut egui::Ui, commit: &Commit, reference: &CommitRef, badge: bool) -> Option<RowAction> {
+    /// Checks out the branch itself, so the HEAD is never detached by it.
+    fn checkout(&self, ui: &mut egui::Ui, commit: &Commit, reference: &CommitRef) -> Option<RowAction> {
         match reference {
             CommitRef::Local { name, head } => {
                 let current = *head || self.status.branch == *name;
@@ -122,19 +123,19 @@ impl GraphMenu<'_> {
                 button(ui, !current, format!("Checkout {name}{suffix}")).then(|| RowAction::git(GitAction::Checkout(name.clone())))
             }
             CommitRef::Remote(remote) => {
+                if reference.on_origin().is_none() && self.has_local(remote) {
+                    // Somebody else's branch with the name of one of ours.
+                    return button(ui, true, format!("Checkout {remote} in a new branch…"))
+                        .then(|| RowAction::name_ref(commit, true, true));
+                }
                 let (_, name) = remote.split_once('/')?;
-                let has_local = self.branches.iter().any(|local| local == name)
-                    || commit
-                        .refs
-                        .iter()
-                        .any(|reference| matches!(reference, CommitRef::Local { name: local, .. } if local == name));
-                if has_local {
-                    return (badge && button(ui, true, format!("Checkout {remote} (detached HEAD)"))).then(|| {
-                        RowAction::confirm(
-                            GitAction::Detach(format!("refs/remotes/{remote}")),
-                            format!("Check out {remote} with a detached HEAD?"),
-                        )
-                    });
+                if self.has_local(remote) {
+                    let label = if self.status.branch == name {
+                        format!("Update {name} to {remote}")
+                    } else {
+                        format!("Checkout {name} and update it to {remote}")
+                    };
+                    return button(ui, true, label).then(|| RowAction::git(GitAction::Update(name.into())));
                 }
                 button(ui, true, format!("Checkout {name} (new local branch tracking {remote})")).then(|| {
                     RowAction::git(GitAction::Track {
@@ -145,6 +146,38 @@ impl GraphMenu<'_> {
             }
             _ => None,
         }
+    }
+
+    /// There is a local branch with the name of this remote one.
+    fn has_local(&self, remote: &str) -> bool {
+        remote
+            .split_once('/')
+            .is_some_and(|(_, name)| self.branches.iter().any(|local| local == name))
+    }
+
+    /// Ways to look at a commit: its branches if it has any, else a new one. A detached HEAD is
+    /// the last resort, as commits made on it are easily lost.
+    fn checkout_commit(&self, ui: &mut egui::Ui, commit: &Commit, what: &str, target: String) -> Option<RowAction> {
+        let mut action = None;
+        let mut has_branch = false;
+        for reference in commit.labels() {
+            if matches!(reference, CommitRef::Local { .. } | CommitRef::Remote(_)) {
+                has_branch = true;
+                action = action.or(self.checkout(ui, commit, reference));
+            }
+        }
+        if has_branch {
+            return action;
+        }
+        if button(ui, true, format!("Checkout {what} in a new branch…")) {
+            return Some(RowAction::name_ref(commit, true, true));
+        }
+        button(ui, true, format!("Checkout {what} without a branch (detached HEAD)")).then(|| {
+            RowAction::confirm(
+                GitAction::Detach(target),
+                format!("Check out {what} with a detached HEAD? New commits will be outside any branch until you create one."),
+            )
+        })
     }
 
     fn merge(&self, ui: &mut egui::Ui, reference: &CommitRef) -> Option<RowAction> {
@@ -185,15 +218,13 @@ impl GraphMenu<'_> {
         let action = ui
             .add_enabled_ui(!self.busy, |ui| match reference {
                 CommitRef::Local { .. } | CommitRef::Remote(_) => self
-                    .checkout(ui, commit, reference, true)
+                    .checkout(ui, commit, reference)
                     .or_else(|| self.merge(ui, reference))
                     .or_else(|| self.delete_branch(ui, reference)),
                 CommitRef::Tag(name) => {
-                    if button(ui, true, format!("Checkout tag {name} (detached HEAD)")) {
-                        return Some(RowAction::confirm(
-                            GitAction::Detach(format!("refs/tags/{name}")),
-                            format!("Check out tag {name} with a detached HEAD?"),
-                        ));
+                    let checkout = self.checkout_commit(ui, commit, &format!("tag {name}"), format!("refs/tags/{name}"));
+                    if checkout.is_some() {
+                        return checkout;
                     }
                     button(ui, true, format!("Delete tag {name}"))
                         .then(|| RowAction::confirm(GitAction::DeleteTag(name.clone()), format!("Delete the local tag {name}?")))
@@ -212,20 +243,13 @@ impl GraphMenu<'_> {
 
     fn git_commands(&self, ui: &mut egui::Ui, commit: &Commit) -> Option<RowAction> {
         let current = self.current_branch();
-        for reference in &commit.refs {
-            if let Some(action) = self.checkout(ui, commit, reference, false) {
-                return Some(action);
-            }
+        let checkout = self.checkout_commit(ui, commit, "this commit", commit.hash.clone());
+        if checkout.is_some() {
+            return checkout;
         }
         let short = &commit.short_hash;
-        if button(ui, true, "Checkout this commit (detached HEAD)") {
-            return Some(RowAction::confirm(
-                GitAction::Detach(commit.hash.clone()),
-                format!("Check out {short} with a detached HEAD? New commits will be outside any branch until you create one."),
-            ));
-        }
         if button(ui, true, "Create branch here…") {
-            return Some(RowAction::name_ref(commit, true));
+            return Some(RowAction::name_ref(commit, true, false));
         }
 
         let reset_label = current.map_or_else(
@@ -299,13 +323,13 @@ impl GraphMenu<'_> {
             ));
         }
 
-        for reference in &commit.refs {
+        for reference in commit.labels() {
             if let Some(action) = self.merge(ui, reference) {
                 return Some(action);
             }
         }
         if button(ui, true, "Create tag here…") {
-            return Some(RowAction::name_ref(commit, false));
+            return Some(RowAction::name_ref(commit, false, false));
         }
         for reference in &commit.refs {
             if let Some(action) = self.delete_branch(ui, reference) {
@@ -583,7 +607,8 @@ mod tests {
 
         for (badge, item, absent) in [
             ("topic/work", "Checkout topic/work", "Copy tag name"),
-            ("v1", "Delete tag v1", "Checkout topic/work"),
+            // The tag is on a branch: no need for a detached HEAD.
+            ("v1", "Delete tag v1", "Checkout tag v1"),
         ] {
             let ctx = egui::Context::default();
             let (output, _) = render(&ctx, &graph, &menu, vec![]);
@@ -686,6 +711,58 @@ mod tests {
         assert!(run(&["branch", "--show-current"]).trim().is_empty());
         GitAction::DeleteTag("v1".into()).run(&local).unwrap();
         assert_eq!(run(&["tag", "--list"]).trim(), "release/1,2");
+    }
+
+    #[test]
+    fn checkouts_prefer_a_branch_to_a_detached_head() {
+        let status = Status {
+            branch: "main".into(),
+            ..Default::default()
+        };
+        let remote = |name: &str| CommitRef::Remote(name.into());
+        let cases = [
+            // Only origin has it, or has newer commits of it.
+            (
+                vec![remote("origin/new")],
+                "Checkout new (new local branch tracking origin/new)",
+                true,
+            ),
+            (vec![remote("origin/topic")], "Checkout topic and update it to origin/topic", true),
+            (vec![remote("origin/main")], "Update main to origin/main", true),
+            (vec![remote("fork/main")], "Checkout fork/main in a new branch…", true),
+            (vec![CommitRef::Tag("v1".into())], "Checkout this commit in a new branch…", false),
+        ];
+        for (refs, item, on_branch) in cases {
+            let mut commit = graph(Vcs::Git).commits.remove(0);
+            commit.refs = refs;
+            let graph = Graph::build(vec![commit]);
+            let menu = GraphMenu {
+                vcs: Vcs::Git,
+                status: &status,
+                branches: &["main".into(), "topic".into()],
+                busy: false,
+                selected: None,
+            };
+            let ctx = egui::Context::default();
+            let (output, _) = render(&ctx, &graph, &menu, vec![]);
+            let row = label(&output, "History subject").unwrap();
+            render(&ctx, &graph, &menu, click(row, PointerButton::Secondary));
+            let (output, _) = render(&ctx, &graph, &menu, vec![]);
+            let detached = label(&output, "Checkout this commit without a branch (detached HEAD)");
+            assert_eq!(detached.is_none(), on_branch, "{item}");
+            let at = label(&output, item).unwrap_or_else(|| panic!("{item}"));
+            let (_, action) = render(&ctx, &graph, &menu, click(at, PointerButton::Primary));
+            match action {
+                Some(RowAction::Run(HistoryAction::Git(GitAction::Track { local, .. }))) => assert_eq!(local, "new"),
+                Some(RowAction::Run(HistoryAction::Git(GitAction::Update(name)))) => assert!(item.contains(&name)),
+                Some(RowAction::Prompt(GraphDialog::NameRef {
+                    branch: true,
+                    checkout: true,
+                    ..
+                })) => assert!(item.contains("new branch")),
+                _ => panic!("unexpected action for {item}"),
+            }
+        }
     }
 
     #[test]

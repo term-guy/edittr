@@ -474,7 +474,7 @@ fn the_graph_lists_commits_of_all_branches_by_date() {
     assert_eq!(subjects(current.commits), ["topic 2", "topic 1", "base"]);
 
     let local = "refs/heads/-feature,(eins)";
-    let remote = "refs/remotes/origin/topic";
+    let remote = "refs/remotes/origin/review";
     git(&["update-ref", local, "main"]);
     git(&["update-ref", remote, "HEAD"]);
     git(&["symbolic-ref", "refs/remotes/origin/HEAD", remote]);
@@ -499,4 +499,64 @@ fn the_graph_lists_commits_of_all_branches_by_date() {
         subjects(page(10, &mut HistoryFilter::Current).commits),
         ["main 2", "main 1", "base"]
     );
+}
+
+#[test]
+fn a_branch_and_its_copy_on_origin_are_one_branch() {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let repo = TestRepo(std::env::temp_dir().join(format!("edittr-git-origin-{}-{unique}", std::process::id())));
+    fs::create_dir(&repo.0).unwrap();
+    let git = |args: &[&str]| run(&repo.0, args).unwrap().trim().to_owned();
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Test Author"]);
+    git(&["config", "user.email", "author@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.hooksPath", ".git/test-hooks"]);
+    let commit = |subject: &str| git(&["commit", "-q", "--allow-empty", "-m", subject]);
+    let origin = "refs/remotes/origin/main";
+    commit("base");
+    git(&["update-ref", origin, "HEAD"]);
+    git(&["update-ref", "refs/remotes/fork/main", "HEAD"]);
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", origin]);
+
+    // One label while both are at the same commit; the fork's branch is another one.
+    let labels = |commit: &Commit| commit.labels().cloned().collect::<Vec<_>>();
+    let main = CommitRef::Local {
+        name: "main".into(),
+        head: true,
+    };
+    let history = log(&repo.0, 10).unwrap();
+    assert_eq!(labels(&history[0]), [main.clone(), CommitRef::Remote("fork/main".into())]);
+    assert!(history[0].is_synced(&main));
+    assert!(!history[0].is_synced(&CommitRef::Remote("fork/main".into())));
+
+    // Origin is ahead: part of the current branch, and checking it out moves the local one there.
+    git(&["switch", "-q", "--detach"]);
+    commit("from origin");
+    git(&["update-ref", origin, "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    let history = log_filtered(&repo.0, 10, &mut HistoryFilter::Current).unwrap();
+    assert_eq!(labels(&history[0]), [CommitRef::Remote("origin/main".into())]);
+    assert!(!history[1].is_synced(&main));
+    let mut picked = HistoryFilter::Picked([b"refs/heads/main".to_vec()].into());
+    assert_eq!(log_filtered(&repo.0, 10, &mut picked).unwrap().len(), 2);
+
+    git(&["branch", "topic"]);
+    git(&["switch", "-q", "topic"]);
+    let update = || HistoryAction::Update("main".into()).run(&repo.0).unwrap();
+    let branch = || git(&["branch", "--show-current"]);
+    let subject = || git(&["log", "-1", "--format=%s"]);
+    assert!(update().contains("up to date"));
+    assert_eq!((branch(), subject()), ("main".into(), "from origin".into()));
+
+    // Ahead of origin, or apart from it: checked out as it is.
+    commit("local");
+    git(&["switch", "-q", "topic"]);
+    assert!(update().contains("aren't on origin"));
+    assert_eq!((branch(), subject()), ("main".into(), "local".into()));
+    git(&["switch", "-q", "--detach", origin]);
+    commit("from origin again");
+    git(&["update-ref", origin, "HEAD"]);
+    assert!(update().contains("diverged"));
+    assert_eq!((branch(), subject()), ("main".into(), "local".into()));
 }

@@ -1,5 +1,6 @@
 use super::{App, Graph, Vcs, egui, git, ic};
 use git::HistoryFilter;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -8,9 +9,11 @@ pub(super) enum HistoryUpdate {
     Finished(Result<(Graph, HistoryFilter), String>),
 }
 
+/// A branch, here and on origin.
 struct Branch {
-    reference: Vec<u8>,
+    references: Vec<Vec<u8>>,
     name: String,
+    remote: bool,
 }
 
 #[derive(Default)]
@@ -26,10 +29,37 @@ fn branch_name(reference: &[u8]) -> String {
     String::from_utf8_lossy(
         reference
             .strip_prefix(b"refs/heads/")
+            .or_else(|| reference.strip_prefix(b"refs/remotes/origin/"))
             .or_else(|| reference.strip_prefix(b"refs/remotes/"))
             .unwrap_or(reference),
     )
     .into_owned()
+}
+
+fn branches(references: Vec<Vec<u8>>) -> Vec<Branch> {
+    let mut branches: Vec<Branch> = Vec::new();
+    // Local branches come first, so one on origin finds its own.
+    let mut rows = HashMap::new();
+    for reference in references {
+        let remote = reference.starts_with(b"refs/remotes/");
+        if remote
+            && let Some(local) = git::same_branch(&reference)
+            && let Some(&row) = rows.get(&local)
+        {
+            let branch: &mut Branch = &mut branches[row];
+            branch.references.push(reference);
+            branch.remote = true;
+            continue;
+        }
+        rows.insert(reference.clone(), branches.len());
+        branches.push(Branch {
+            name: branch_name(&reference),
+            references: vec![reference],
+            remote,
+        });
+    }
+    branches.sort_by(|a, b| a.name.cmp(&b.name));
+    branches
 }
 
 impl State {
@@ -38,8 +68,13 @@ impl State {
             HistoryFilter::All => "All branches".into(),
             HistoryFilter::Current if current.is_empty() || current == "HEAD" => "Current branch: HEAD".into(),
             HistoryFilter::Current => format!("Current branch: {current}"),
-            HistoryFilter::Picked(refs) if refs.len() == 1 => branch_name(refs.first().unwrap()),
-            HistoryFilter::Picked(refs) => format!("{} branches", refs.len()),
+            HistoryFilter::Picked(refs) => {
+                let names: BTreeSet<_> = refs.iter().map(|reference| branch_name(reference)).collect();
+                match names.first() {
+                    Some(name) if names.len() == 1 => name.clone(),
+                    _ => format!("{} branches", names.len()),
+                }
+            }
         };
         let button = ui
             .scope(|ui| {
@@ -61,14 +96,7 @@ impl State {
                     let repo = repo.to_path_buf();
                     let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
-                        let result = git::branch_refs(&repo).map(|refs| {
-                            refs.into_iter()
-                                .map(|reference| Branch {
-                                    name: branch_name(&reference),
-                                    reference,
-                                })
-                                .collect()
-                        });
+                        let result = git::branch_refs(&repo).map(branches);
                         let _ = tx.send(result);
                         ctx.request_repaint();
                     });
@@ -145,34 +173,38 @@ impl State {
             |ui, rows| {
                 for row in rows {
                     let branch = &branches[self.matches[row]];
-                    let mut checked = matches!(&self.selected, HistoryFilter::Picked(refs) if refs.contains(&branch.reference));
+                    let mut checked =
+                        matches!(&self.selected, HistoryFilter::Picked(refs) if branch.references.iter().any(|r| refs.contains(r)));
                     if ui
-                        .push_id(&branch.reference, |ui| {
+                        .push_id(&branch.references[0], |ui| {
                             let size = egui::vec2(ui.available_width(), row_height);
                             ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.set_min_size(size);
-                                ui.checkbox(&mut checked, &branch.name)
+                                let cloud = if branch.remote { ic::CLOUD } else { "" };
+                                ui.checkbox(&mut checked, format!("{} {cloud}", branch.name))
                             })
                             .inner
                         })
                         .inner
-                        .on_hover_text(String::from_utf8_lossy(&branch.reference))
+                        .on_hover_text(String::from_utf8_lossy(&branch.references.join(&b'\n')))
                         .changed()
                     {
-                        selection = Some((&branch.reference, checked));
+                        selection = Some((&branch.references, checked));
                     }
                 }
             },
         );
-        let (reference, checked) = selection?;
+        let (references, checked) = selection?;
         let mut refs = match &self.selected {
             HistoryFilter::Picked(refs) => refs.clone(),
             _ => Default::default(),
         };
-        if checked {
-            refs.insert(reference.clone());
-        } else {
-            refs.remove(reference);
+        for reference in references {
+            if checked {
+                refs.insert(reference.clone());
+            } else {
+                refs.remove(reference);
+            }
         }
         Some(if refs.is_empty() {
             HistoryFilter::All
@@ -226,7 +258,9 @@ mod tests {
 
     fn label(output: &FullOutput, name: &str) -> Option<Pos2> {
         output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(shape) if shape.galley.text().ends_with(name) => Some(shape.visual_bounding_rect().center()),
+            egui::Shape::Text(shape) if shape.galley.text().trim_end_matches(ic::CLOUD).trim_end().ends_with(name) => {
+                Some(shape.visual_bounding_rect().center())
+            }
             _ => None,
         })
     }
@@ -262,6 +296,20 @@ mod tests {
         git(&["config", "core.hooksPath", ".git/test-hooks"]);
         git(&["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial"]);
         git(&["update-ref", "refs/remotes/origin/feature/x", "HEAD"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["update-ref", "refs/remotes/fork/main", "HEAD"]);
+        let listed: Vec<_> = branches(git::branch_refs(&repo.0).unwrap())
+            .into_iter()
+            .map(|branch| (branch.name, branch.references.len(), branch.remote))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("feature/x".into(), 1, true),
+                ("fork/main".into(), 1, true),
+                ("main".into(), 2, true)
+            ]
+        );
 
         let ctx = egui::Context::default();
         let mut state = State::default();
@@ -272,7 +320,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let ready = loop {
             let frame = render(&ctx, &mut state, &repo.0, Vec::new());
-            if label(&frame, "origin/feature/x").is_some() {
+            if label(&frame, "feature/x").is_some() {
                 break frame;
             }
             assert!(Instant::now() < deadline, "branch picker did not load");
@@ -283,7 +331,7 @@ mod tests {
         render(&ctx, &mut state, &repo.0, vec![Event::Text("FEATURE".into())]);
         let filtered = render(&ctx, &mut state, &repo.0, Vec::new());
         assert!(label(&filtered, "main").is_none());
-        let branch = label(&filtered, "origin/feature/x").unwrap();
+        let branch = label(&filtered, "feature/x").unwrap();
         assert!(branch.x < 110.0, "the names start at the left: {branch:?}");
 
         render(&ctx, &mut state, &repo.0, click(branch));
@@ -301,6 +349,6 @@ mod tests {
         assert_eq!(state.selected, HistoryFilter::Current);
         let closed = render(&ctx, &mut state, &repo.0, Vec::new());
         assert!(label(&closed, "Current branch: main").is_some());
-        assert!(label(&closed, "origin/feature/x").is_none());
+        assert!(label(&closed, "feature/x").is_none());
     }
 }

@@ -1,6 +1,7 @@
 //! Git graph: assigns each commit a lane and draws edges between rows.
 
 use crate::git::{Commit, CommitRef};
+use crate::icons as ic;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,9 +84,8 @@ impl Branches {
         for (row, commit) in commits.iter().enumerate() {
             tips.extend(commit.refs.iter().filter_map(|reference| match reference {
                 CommitRef::Local { name, .. } => Some((if is_main(name) { 0 } else { 2 }, row, name.as_str())),
-                // A branch has the same color here and on the remote.
                 CommitRef::Remote(name) => {
-                    let name = name.split_once('/').map_or(name.as_str(), |(_, name)| name);
+                    let name = reference.on_origin().unwrap_or(name);
                     Some((if is_main(name) { 1 } else { 3 }, row, name))
                 }
                 CommitRef::Tag(_) | CommitRef::Head | CommitRef::SvnBase | CommitRef::Other(_) => None,
@@ -98,6 +98,8 @@ impl Branches {
             of: vec![NONE; commits.len()],
             colors: Vec::new(),
         };
+        // A branch is the same one here and on origin, also where only one of them has the commits.
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
         let named = tips.into_iter().map(|(rank, row, name)| (row, name, rank < 2));
         let unnamed = commits.iter().enumerate().map(|(row, commit)| (row, commit.hash.as_str(), false));
         for (tip, name, main) in named.chain(unnamed) {
@@ -105,17 +107,19 @@ impl Branches {
             if next.is_none() {
                 continue;
             }
-            let branch = branches.colors.len();
-            branches.colors.push(if main {
-                MAIN_COLOR
-            } else {
-                let first = u32::from(has_main);
-                // FNV-1a: a name gets the same color whatever else is in the history.
-                let hash = name
-                    .bytes()
-                    .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-                (first + hash % (PALETTE.len() as u32 - first)) as u8
-            });
+            let branch = *by_name.entry(name).or_insert(branches.colors.len());
+            if branch == branches.colors.len() {
+                branches.colors.push(if main {
+                    MAIN_COLOR
+                } else {
+                    let first = u32::from(has_main);
+                    // FNV-1a: a name gets the same color whatever else is in the history.
+                    let hash = name
+                        .bytes()
+                        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+                    (first + hash % (PALETTE.len() as u32 - first)) as u8
+                });
+            }
             while let Some(row) = next {
                 branches.of[row] = branch;
                 next = commits[row]
@@ -530,22 +534,29 @@ fn ref_labels(
         clicked |= response.clicked();
         response
     };
-    for (i, reference) in c.refs.iter().enumerate() {
-        let (text, color) = ref_style(reference, lane);
-        let more = c.refs.len() - i;
+    let refs: Vec<_> = c.labels().collect();
+    for (i, &reference) in refs.iter().enumerate() {
+        let (text, color) = ref_style(c, reference, lane);
+        let more = refs.len() - i;
         // Room for the "+3" that may have to follow.
         let room = limit - x - 8.0 - if more > 1 { 36.0 } else { 0.0 };
         let galley = elided(&painter, &text, mono.clone(), label_text(color), room.max(48.0));
         if i > 0 && galley.elided {
-            let names: Vec<_> = c.refs[i..].iter().map(|r| ref_style(r, lane).0).collect();
+            let names: Vec<_> = refs[i..].iter().map(|r| ref_style(c, r, lane).0).collect();
             let galley = elided(&painter, &format!("+{more}"), mono.clone(), label_text(lane), f32::INFINITY);
             label(&mut x, galley, lane, i).on_hover_text(names.join("\n"));
             break;
         }
         let cut = galley.elided;
         let mut badge = label(&mut x, galley, color, i);
-        if cut {
-            badge = badge.on_hover_text(&text);
+        let hover = match reference {
+            CommitRef::Local { name, .. } if c.is_synced(reference) => format!("{name}, the same on origin"),
+            CommitRef::Remote(name) => name.clone(),
+            _ if cut => text,
+            _ => String::new(),
+        };
+        if !hover.is_empty() {
+            badge = badge.on_hover_text(hover);
         }
         if matches!(reference, CommitRef::Local { .. } | CommitRef::Remote(_) | CommitRef::Tag(_)) {
             badge.context_menu(|ui| menu(ui, c, Some(reference)));
@@ -582,12 +593,17 @@ fn free_color(wanted: u8, lanes: &[Option<Lane>]) -> u8 {
 
 /// Label text and fill: branches (and HEAD) in their lane's color; remote branches a
 /// little darker so local and remote copies of a branch can be told apart; tags amber.
-fn ref_style(r: &CommitRef, lane: Color32) -> (String, Color32) {
+/// A cloud marks what is on a remote.
+fn ref_style(c: &Commit, r: &CommitRef, lane: Color32) -> (String, Color32) {
     let darker = |c: Color32| Color32::from_rgb((c.r() as f32 * 0.7) as u8, (c.g() as f32 * 0.7) as u8, (c.b() as f32 * 0.7) as u8);
     match r {
-        CommitRef::Local { name, head: true } => (format!("● {name}"), lane),
-        CommitRef::Local { name, head: false } => (name.clone(), lane),
-        CommitRef::Remote(name) | CommitRef::Other(name) => (name.clone(), darker(lane)),
+        CommitRef::Local { name, head } => {
+            let dot = if *head { "● " } else { "" };
+            let cloud = if c.is_synced(r) { format!(" {}", ic::CLOUD) } else { String::new() };
+            (format!("{dot}{name}{cloud}"), lane)
+        }
+        CommitRef::Remote(name) => (format!("{} {}", ic::CLOUD, r.on_origin().unwrap_or(name)), darker(lane)),
+        CommitRef::Other(name) => (name.clone(), darker(lane)),
         CommitRef::Tag(name) => (name.clone(), Color32::from_rgb(0x9a, 0x6d, 0x14)),
         CommitRef::Head => ("HEAD".into(), lane),
         CommitRef::SvnBase => ("●".into(), lane),
@@ -699,6 +715,17 @@ mod tests {
         assert_ne!(moved.rows[1].col, graph.rows[0].col);
         assert_eq!(moved.rows[2].color, MAIN_COLOR);
         assert_ne!(moved.rows[0].color, moved.rows[1].color);
+
+        // Commits only origin has are on the same branch, also with other branches beside it.
+        let mut ahead = commits();
+        ahead[0].refs = vec![CommitRef::Remote("origin/topic".into())];
+        ahead[2].refs = vec![CommitRef::Local {
+            name: "topic".into(),
+            head: false,
+        }];
+        let ahead = Graph::build(ahead);
+        assert_eq!(ahead.rows[0].color, ahead.rows[2].color);
+        assert_eq!(ahead.rows[0].color, topic);
 
         // The remote says which branch is the main one.
         let mut named = commits();

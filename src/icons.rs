@@ -18,6 +18,7 @@ pub const CHECK_SQUARE: &str = "\u{100186}";
 pub const EYE: &str = "\u{100220}";
 pub const SQUARE: &str = "\u{10045E}";
 pub const CHECK: &str = "\u{100182}";
+pub const CLOUD: &str = "\u{1001AA}";
 pub const CLOUD_ARROW_DOWN: &str = "\u{1001AC}";
 pub const FILE: &str = "\u{100230}";
 pub const FILE_PLUS: &str = "\u{100236}";
@@ -144,6 +145,7 @@ mod tests {
                     PLAY,
                     STOP,
                     ARROW_CLOCKWISE,
+                    CLOUD,
                 ] {
                     assert!(fonts.has_glyphs(&FontId::proportional(14.0), icon), "missing glyph {icon:?}");
                 }
