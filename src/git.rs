@@ -2,8 +2,10 @@
 //! (no libgit2) and always matches the user's git config, hooks and credentials.
 
 use crate::diff::{FileDiff, unified_hunks};
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 pub(crate) use hunks::{BufferBase, apply_diff_hunk, stage_buffer_hunk};
 mod hunks;
@@ -26,8 +28,12 @@ fn run_raw(repo: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 /// Run git, returning stdout on success or stderr (trimmed) as the error.
 pub fn run(repo: &Path, args: &[&str]) -> Result<String, String> {
-    match run_raw(repo, args) {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+    output_bytes(run_raw(repo, args)).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+fn output_bytes(output: std::io::Result<Output>) -> Result<Vec<u8>, String> {
+    match output {
+        Ok(o) if o.status.success() => Ok(o.stdout),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
             let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -442,26 +448,112 @@ fn parse_ref(decoration: &str) -> Option<CommitRef> {
     }
 }
 
-pub fn log(repo: &Path, limit: usize) -> Result<Vec<Commit>, String> {
-    let n = format!("-n{limit}");
-    let out = run(
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Current,
+    /// Full ref names, kept as bytes because Git allows names outside UTF-8.
+    Picked(BTreeSet<Vec<u8>>),
+}
+
+fn history_refs(repo: &Path) -> Result<Vec<u8>, String> {
+    output_bytes(run_raw(
         repo,
         &[
-            "log",
-            "--all",
-            "--topo-order",
-            "--decorate=full",
-            "--decorate-refs=HEAD",
-            "--decorate-refs=refs/heads/",
-            "--decorate-refs=refs/remotes/",
-            "--decorate-refs=refs/tags/",
-            "--decorate-refs=refs/stash",
-            "-z",
-            &n,
-            "--format=%H%x00%h%x00%P%x00%an%x00%ad%x00%D%x00%s%x00%B",
-            "--date=format:%Y-%m-%d %H:%M",
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(symref)",
+            "--",
+            "refs/heads/",
+            "refs/remotes/",
         ],
-    )?;
+    ))
+}
+
+fn branch_tips(output: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    output.split(|&byte| byte == b'\n').filter_map(|line| {
+        let mut fields = line.split(|&byte| byte == 0);
+        let (name, hash, symref) = (fields.next()?, fields.next()?, fields.next()?);
+        // The remote's default-branch pointer is already represented by its target.
+        (symref.is_empty() || !name.starts_with(b"refs/remotes/")).then_some((name, hash))
+    })
+}
+
+pub fn branch_refs(repo: &Path) -> Result<Vec<Vec<u8>>, String> {
+    Ok(branch_tips(&history_refs(repo)?).map(|(name, _)| name.to_vec()).collect())
+}
+
+#[cfg(test)]
+pub fn log(repo: &Path, limit: usize) -> Result<Vec<Commit>, String> {
+    log_filtered(repo, limit, &mut HistoryFilter::All)
+}
+
+/// Picked branches that no longer exist are removed from `filter`.
+pub fn log_filtered(repo: &Path, limit: usize, filter: &mut HistoryFilter) -> Result<Vec<Commit>, String> {
+    let mut tips = Vec::new();
+    if let HistoryFilter::Picked(picked) = filter {
+        let output = history_refs(repo)?;
+        let mut existing = BTreeSet::new();
+        for (name, hash) in branch_tips(&output) {
+            if picked.contains(name) {
+                existing.insert(name.to_vec());
+                tips.extend_from_slice(hash);
+                tips.push(b'\n');
+            }
+        }
+        *filter = if existing.is_empty() {
+            HistoryFilter::All
+        } else {
+            HistoryFilter::Picked(existing)
+        };
+    }
+    let n = format!("-n{limit}");
+    let mut args = vec![
+        "log",
+        // Newest first whatever the branch, but never a parent above its child (the lanes rely on
+        // it). The date shown is the one sorted by, all in the same time zone.
+        "--date-order",
+        "--decorate=full",
+        "--decorate-refs=HEAD",
+        "--decorate-refs=refs/heads/",
+        "--decorate-refs=refs/remotes/",
+        "--decorate-refs=refs/tags/",
+        "--decorate-refs=refs/stash",
+        "-z",
+        &n,
+        "--format=%H%x00%h%x00%P%x00%an%x00%cd%x00%D%x00%s%x00%B",
+        "--date=format-local:%Y-%m-%d %H:%M",
+    ];
+    let out = match filter {
+        HistoryFilter::All => {
+            args.extend(["--all", "--"]);
+            run(repo, &args)?
+        }
+        HistoryFilter::Current => {
+            args.extend(["--ignore-missing", "--end-of-options", "HEAD", "--"]);
+            run(repo, &args)?
+        }
+        HistoryFilter::Picked(_) => {
+            // Use the resolved hashes so a branch removed after enumeration can't break the log.
+            // Read them from stdin to keep large selections within the command-line size limit.
+            args.extend(["--stdin", "--end-of-options", "--"]);
+            let mut child = cmd(repo)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|err| format!("failed to run git: {err}"))?;
+            let mut stdin = child.stdin.take().unwrap();
+            let (output, written) = std::thread::scope(|scope| {
+                let writer = scope.spawn(move || stdin.write_all(&tips));
+                (child.wait_with_output(), writer.join().unwrap())
+            });
+            let out = output_bytes(output)?;
+            written.map_err(|err| format!("failed to send branch tips to git: {err}"))?;
+            String::from_utf8_lossy(&out).into_owned()
+        }
+    };
     let fields: Vec<_> = out.split_terminator('\0').collect();
     Ok(fields
         .as_chunks::<8>()

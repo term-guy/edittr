@@ -55,7 +55,7 @@ impl App {
         }
         // A commit's or a stash's changes in their own views; a very large file's own find.
         match self.tabs.get_mut(self.active) {
-            Some(Tab::Graph) => return self.graph_detail.open_find(),
+            Some(Tab::Graph) => return self.graph_find(),
             Some(Tab::Stash(view)) => return view.detail.open_find(),
             Some(Tab::Large(view)) => {
                 view.focus_find = true;

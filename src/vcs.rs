@@ -12,6 +12,11 @@ pub enum Vcs {
     Svn,
 }
 
+pub struct HistoryPage {
+    pub commits: Vec<Commit>,
+    pub more: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum HistoryAction {
     Git(git::HistoryAction),
@@ -277,11 +282,27 @@ impl Vcs {
         }
     }
 
-    pub fn log(self, root: &Path, limit: usize, cached: impl FnOnce(Vec<Commit>)) -> Result<Vec<Commit>, String> {
-        match self {
-            Self::Git => git::log(root, limit),
-            Self::Svn => svn::log(root, limit, false, cached),
-        }
+    /// The newest `limit` commits. `cached` gets what is already known while the server is asked.
+    pub fn history(
+        self,
+        root: &Path,
+        limit: usize,
+        filter: &mut git::HistoryFilter,
+        refresh: bool,
+        cached: impl FnOnce(HistoryPage),
+    ) -> Result<HistoryPage, String> {
+        let probe = limit.saturating_add(1);
+        let page = |mut commits: Vec<Commit>| {
+            let more = commits.len() > limit;
+            commits.truncate(limit);
+            HistoryPage { commits, more }
+        };
+        let publish_cached = |commits| cached(page(commits));
+        let commits = match self {
+            Self::Git => git::log_filtered(root, probe, filter),
+            Self::Svn => svn::log(root, probe, refresh, publish_cached),
+        }?;
+        Ok(page(commits))
     }
 
     pub(crate) fn path_history(
@@ -305,13 +326,6 @@ impl Vcs {
         entry: &crate::file_history::Entry,
     ) -> Result<crate::hex::Pair, String> {
         crate::file_history::binary_patch_sides(root, path, entry)
-    }
-
-    pub fn refresh_log(self, root: &Path, limit: usize, cached: impl FnOnce(Vec<Commit>)) -> Result<Vec<Commit>, String> {
-        match self {
-            Self::Git => self.log(root, limit, cached),
-            Self::Svn => svn::log(root, limit, true, cached),
-        }
     }
 
     /// The committed version of `rel` (git: HEAD, svn: the local pristine BASE copy),

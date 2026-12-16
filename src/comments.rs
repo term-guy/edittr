@@ -94,7 +94,7 @@ fn syntax_of(lang: &str) -> Option<&'static Syntax> {
     Some(match lang.to_ascii_lowercase().as_str() {
         "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp" | "tpp" | "ino" | "cu" | "cuh" | "m"
         | "mm" | "cs" | "java" | "php" | "dart" | "proto" | "glsl" | "vert" | "frag" | "hlsl" | "d" | "sol" | "zig" | "v" | "sv" | "vh"
-        | "jsonc" | "json5" | "groovy" | "gradle" | "c3" | "odin" | "hx" | "fx" | "dts" | "dtsi" => &C,
+        | "jsonc" | "json5" | "groovy" | "gradle" | "c3" | "odin" | "hx" | "fx" | "dts" | "dtsi" | "can" | "cin" => &C,
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" | "go" | "vue" | "svelte" => &JS,
         "swift" | "kt" | "kts" | "scala" | "sc" => &NESTED_C,
         "rs" => &RUST,

@@ -607,7 +607,8 @@ pub fn log(root: &Path, limit: usize, refresh: bool, cached: impl FnOnce(Vec<Com
     if !refresh && history.backfill >= limit && file.as_deref().is_some_and(|file| history_is_recent(root, file)) {
         return Ok(history.commits(limit, base_revision));
     }
-    if !history.entries.is_empty() {
+    // A wider request needs a fresh backfill. Keep the previous graph visible until it arrives.
+    if !history.entries.is_empty() && (history.backfill >= limit || history.entries.len() >= limit) {
         cached(history.commits(limit, base_revision));
     }
 
@@ -985,6 +986,50 @@ Details</msg></logentry>
         let utc = crate::blame::date_to_epoch("2008-05-29T13:26:12Z").unwrap();
         assert_eq!(commits[2].date, crate::blame::local_date_time(utc));
         assert!(history.commits(4, None)[3].author.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires svn and svnadmin"]
+    fn growing_history_backfills_a_local_repository() {
+        use crate::git::HistoryFilter;
+        use crate::vcs::Vcs;
+
+        let scratch = Scratch::new().unwrap();
+        let root = crate::workspace::canonical(&scratch.0).unwrap();
+        let repo = root.join("repo");
+        assert!(command(&root, "svnadmin").args(["create", "repo"]).status().unwrap().success());
+        let url = url::Url::from_directory_path(&repo).unwrap();
+        real_tests::cli(&root, &["checkout", "--quiet", url.as_str(), "wc"]);
+        let wc = root.join("wc");
+        for dir in ["one", "two", "three", "four"] {
+            real_tests::cli(&wc, &["mkdir", dir]);
+            real_tests::cli(&wc, &["commit", "--quiet", "-m", &format!("Add {dir}")]);
+        }
+        TEST_CACHE.with(|cache| cache.replace(Some(root.join("cache"))));
+        let path = info(&wc, ".").unwrap().history_file().unwrap();
+        let page = |limit| {
+            Vcs::Svn
+                .history(&wc, limit, &mut HistoryFilter::All, false, |_| panic!("unexpected cache preview"))
+                .unwrap()
+        };
+
+        let first = page(2);
+        assert!(first.more);
+        assert_eq!(first.commits.len(), 2);
+        assert_eq!(read_cache::<History>(&path).unwrap().backfill, 3);
+        let grown = page(4);
+        assert!(!grown.more);
+        assert_eq!(
+            grown.commits.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>(),
+            ["r4", "r3", "r2", "r1"]
+        );
+        assert_eq!(read_cache::<History>(&path).unwrap().backfill, 5);
+
+        fs::rename(repo, root.join("offline")).unwrap();
+        let cached = page(4);
+        assert!(!cached.more);
+        assert_eq!(cached.commits.len(), 4);
+        TEST_CACHE.with(|cache| cache.replace(None));
     }
 
     #[test]

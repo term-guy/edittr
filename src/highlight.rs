@@ -32,8 +32,8 @@ fn assets() -> &'static Assets {
 }
 
 /// Grammars the bundled set lacks: config files (INI, .env, TOML), Kotlin, Swift, Dockerfile, Vue, TypeScript (+ TSX),
-/// SCSS (also Less and Sass), Zig, CMake, Terraform / HCL, Protocol Buffers, GraphQL and PowerShell.
-const EXTRA_SYNTAXES: [&str; 16] = [
+/// SCSS (also Less and Sass), Zig, CMake, Terraform / HCL, Protocol Buffers, GraphQL, PowerShell and CAPL.
+const EXTRA_SYNTAXES: [&str; 17] = [
     include_str!("../assets/syntaxes/INI.sublime-syntax"),
     include_str!("../assets/syntaxes/Dotenv.sublime-syntax"),
     include_str!("../assets/syntaxes/TOML.sublime-syntax"),
@@ -50,6 +50,7 @@ const EXTRA_SYNTAXES: [&str; 16] = [
     include_str!("../assets/syntaxes/Protobuf.sublime-syntax"),
     include_str!("../assets/syntaxes/GraphQL.sublime-syntax"),
     include_str!("../assets/syntaxes/PowerShell.sublime-syntax"),
+    include_str!("../assets/syntaxes/CAPL.sublime-syntax"),
 ];
 
 fn syntaxes() -> SyntaxSet {
@@ -1168,6 +1169,116 @@ mod tests {
         assert!(
             cmake.iter().any(|(t, p)| t.contains("SRC_DIR") && *p == Part::Variable),
             "{cmake:?}"
+        );
+    }
+
+    #[test]
+    fn capl_grammar() {
+        for lang in ["can", "cin", "CAN"] {
+            assert_eq!(syntax(lang).map(|s| s.name.as_str()), Some("CAPL"), "{lang}");
+        }
+        let text = r#"/*@!Encoding:1252*/
+includes
+{
+  #include "common.cin"
+}
+variables {
+  message EngineData engineMsg;
+  message 0x18FF10x extended = { dlc = 8 };
+  msTimer cycle;
+  const long MAX_COUNT = 10;
+  char text[20] = "on message";
+}
+on message CAN1.Gateway // from the bus
+{
+  if (this.byte(0) % 2 == 1.5) output(engineMsg);
+  @sysvar::Engine::Speed = $EngineData::RPM.raw;
+  write("%d in %s", this.long(4), %NODE_NAME%);
+}
+on key 'a' { setTimer(cycle, 100); }
+on sysvar_update Body::Door { on = 3; }
+on message *
+{
+}
+on somethingNew Name {}
+testcase CheckDoor(int timer_ms) { return; }
+"#;
+        let highlighter = Highlighter::new(theme(true));
+        let mut state = (
+            ParseState::new(syntax("can").unwrap()),
+            HighlightState::new(&highlighter, ScopeStack::new()),
+        );
+        let lines: Vec<Vec<_>> = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let (spans, _) = highlight_line(line, &mut state, &highlighter, false, Color32::WHITE, &mut ScopeCache::new());
+                spans.into_iter().map(|s| (line[s.range].trim().to_string(), s.part)).collect()
+            })
+            .collect();
+        let check = |start: &str, expected: &[(&str, Part)]| {
+            let i = text.lines().position(|line| line.trim_start().starts_with(start)).unwrap();
+            for &(token, part) in expected {
+                assert!(
+                    lines[i].iter().any(|(t, p)| t.trim_matches(['"', '\'']) == token && *p == part),
+                    "{token} {part:?}: {:?}",
+                    lines[i]
+                );
+            }
+        };
+        use Part::*;
+        assert!(lines[0].iter().all(|(t, p)| t.is_empty() || *p == Comment), "{:?}", lines[0]);
+        check("includes", &[("includes", Keyword)]);
+        check("#include", &[("#include", Macro), ("common.cin", String)]);
+        check("variables", &[("variables", Keyword)]);
+        check(
+            "message Eng",
+            &[("message", Keyword), ("EngineData", Type), ("engineMsg", Foreground)],
+        );
+        check("message 0x", &[("message", Keyword), ("0x18FF10x", Number), ("8", Number)]);
+        check("msTimer", &[("msTimer", Keyword)]);
+        check("const", &[("const", Keyword), ("long", Keyword), ("MAX_COUNT", Constant)]);
+        check("char", &[("char", Keyword), ("on message", String)]);
+        check(
+            "on message CAN1",
+            &[
+                ("on", Keyword),
+                ("message", Keyword),
+                ("CAN1", Constant),
+                ("Gateway", Function),
+                ("// from the bus", Comment),
+            ],
+        );
+        check(
+            "if",
+            &[
+                ("if", Keyword),
+                ("this", Keyword),
+                ("byte", Function),
+                ("%", Operator),
+                ("1.5", Number),
+                ("output", Function),
+            ],
+        );
+        check("@sysvar", &[("@sysvar::Engine::Speed", Variable), ("$EngineData::RPM", Variable)]);
+        check("write", &[("write", Function), ("long", Function), ("%NODE_NAME%", Macro)]);
+        check(
+            "on key",
+            &[("key", Keyword), ("a", String), ("setTimer", Function), ("100", Number)],
+        );
+        check("on sysvar", &[("sysvar_update", Keyword), ("Body::Door", Function), ("3", Number)]);
+        check("on message *", &[("*", Operator)]);
+        check(
+            "on somethingNew",
+            &[("on", Keyword), ("somethingNew", Function), ("Name", Function)],
+        );
+        check(
+            "testcase",
+            &[
+                ("testcase", Keyword),
+                ("CheckDoor", Function),
+                ("int", Keyword),
+                ("return", Keyword),
+            ],
         );
     }
 

@@ -264,7 +264,7 @@ fn svn_real_working_copy_operations() {
     );
     assert!(SVN.base_text(&wc, "new & loose.txt").is_none());
 
-    let log = SVN.log(&wc, 20, |_| {}).unwrap();
+    let log = super::log(&wc, 20, false, |_| {}).unwrap();
     assert_eq!(log.iter().map(|entry| entry.hash.as_str()).collect::<Vec<_>>(), ["r1"]);
     assert_eq!(log[0].subject, "Initial 中文 & setup");
     let detail = SVN.show_commit(&wc, "r1");
@@ -306,7 +306,7 @@ fn svn_real_working_copy_operations() {
     if cfg!(unix) {
         assert_eq!(SVN.base_text(&wc, " leading and trailing ").as_deref(), Some("spaces\n"));
     }
-    let log = SVN.refresh_log(&wc, 20, |_| {}).unwrap();
+    let log = super::log(&wc, 20, true, |_| {}).unwrap();
     assert_eq!(log[0].hash, "r2");
     assert_eq!(log[0].parents, ["r1"]);
     assert!(SVN.show_commit(&wc, "2").contains(message));
@@ -402,7 +402,7 @@ fn svn_real_large_changes() {
     let (out, _) = timed("commit all 8,000 changes", || SVN.commit(wc, message, false).unwrap());
     assert!(out.contains("Committed revision 2"));
     assert!(status(wc).is_empty());
-    let (log, _) = timed("bulk history", || SVN.log(wc, 10, |_| {}).unwrap());
+    let (log, _) = timed("bulk history", || super::log(wc, 10, false, |_| {}).unwrap());
     assert_eq!(log.iter().map(|entry| entry.hash.as_str()).collect::<Vec<_>>(), ["r2", "r1"]);
     assert_eq!(log[0].subject, "Bulk changes 中文");
     let (diff, _) = timed("show revision with 8,000 changes", || SVN.show_commit(wc, "r2"));
@@ -427,9 +427,13 @@ fn svn_real_history_pages_and_offline_cache() {
         }
     });
 
-    assert!(SVN.log(&wc, 0, |_| panic!("zero limit uses no history")).unwrap().is_empty());
+    assert!(
+        super::log(&wc, 0, false, |_| panic!("zero limit uses no history"))
+            .unwrap()
+            .is_empty()
+    );
     for limit in [17, 130, 300, 350] {
-        let (log, _) = timed(&format!("history limit {limit}"), || SVN.log(&wc, limit, |_| {}).unwrap());
+        let (log, _) = timed(&format!("history limit {limit}"), || super::log(&wc, limit, false, |_| {}).unwrap());
         assert_eq!(log.len(), limit.min(300));
         for (entry, revision) in log.iter().zip((1..=300).rev()) {
             assert_eq!(entry.hash, format!("r{revision}"));
@@ -439,8 +443,10 @@ fn svn_real_history_pages_and_offline_cache() {
 
     fixture.stop();
     let log = timed("history cache with svnserve stopped", || {
-        SVN.log(&wc, 300, |_| panic!("a cache hit should return before starting a server fetch"))
-            .unwrap()
+        super::log(&wc, 300, false, |_| {
+            panic!("a cache hit should return before starting a server fetch")
+        })
+        .unwrap()
     })
     .0;
     assert_eq!(log.len(), 300);

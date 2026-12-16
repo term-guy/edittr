@@ -1,0 +1,127 @@
+%YAML 1.2
+---
+# CAPL (Vector CANoe / CANalyzer): event procedures, sections, messages, signals and system variables.
+name: CAPL
+file_extensions: [can, cin]
+scope: source.capl
+variables:
+  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  qualified: '{{ident}}(?:(?:::|\.){{ident}})*'
+contexts:
+  main:
+    - include: comments
+    - match: '^\s*(on)\b'
+      captures:
+        1: keyword.control.event.capl
+      push: event
+    - match: '^\s*(includes|variables)\b(?=\s*(?:\{|/[/*]|$))'
+      captures:
+        1: keyword.declaration.section.capl
+    - match: '#\s*include\b'
+      scope: keyword.control.import.include.capl
+    - match: '#\s*(?:if|ifdef|ifndef|elif|else|endif|define|undef|pragma)\b'
+      scope: keyword.control.preprocessor.capl
+    - include: literals
+    # Predefined macros; a plain "%" is the remainder.
+    - match: '%(?:[A-Z0-9]+(?:_[A-Z0-9]+)+|CHANNEL)%'
+      scope: constant.other.macro.capl
+    # Values of system / environment variables (@) and signals ($).
+    - match: '[@$]{{ident}}(?:::{{ident}})*'
+      scope: variable.other.capl
+    - match: '\b(?:if|else|for|while|do|switch|case|default|break|continue|return|this)\b'
+      scope: keyword.control.capl
+    - match: '\b(?:const|static|export|extern|testcase|testfunction|_align)\b'
+      scope: storage.modifier.capl
+    - match: '\b(enum|struct)\b(?:\s+({{ident}}))?'
+      captures:
+        1: storage.type.capl
+        2: entity.name.class.capl
+    # The message, frame or diagnostic object from the database comes before the variable's name.
+    - match: '\b(message|multiplexed_message|linFrame|linMessage|pdu|signal|diagRequest|diagResponse)\b(?:\s+({{qualified}})(?=\s+{{ident}}|\s*\*))?'
+      captures:
+        1: storage.type.capl
+        2: entity.name.class.capl
+    - match: '\b(?:void|char|byte|word|dword|qword|int|long|int64|float|double|timer|msTimer|sysvar(?:Int|Float|String|Data|IntArray|FloatArray|LongLong)?|envVar|ethernetPacket|fr(?:Frame|PDU|StartCycle|Slot|Error|Status|NullFrame)|linHeader|linSleepModeEvent|linWakeupFrame|mostMessage|mostAmsMessage|errorFrame|serviceSignal)\b(?!\s*\()'
+      scope: storage.type.capl
+    - match: '{{ident}}(?:::{{ident}})*(?=\s*\()'
+      scope: entity.name.function.capl
+    - match: '{{ident}}(?:::{{ident}})+'
+      scope: variable.other.capl
+    # A member may be named like a type (msg.byte(0), this.signal).
+    - match: '(\.)({{ident}})(?=\s*\()'
+      captures:
+        1: punctuation.accessor.capl
+        2: entity.name.function.capl
+    - match: '(\.){{ident}}'
+      captures:
+        1: punctuation.accessor.capl
+    # Here rather than by the ALL_CAPS rule of other languages, which would split $Engine::RPM.
+    - match: '\b[A-Z][A-Z0-9_]+\b'
+      scope: constant.other.caps.capl
+    - match: '{{ident}}'
+    - match: '[-+*/%=<>!&|^~?]+'
+      scope: keyword.operator.capl
+    - match: '[{}\[\](),;:.]'
+      scope: punctuation.separator.capl
+
+  # "on message CAN1.0x100x, EngineData" up to the body.
+  event:
+    - include: comments
+    - match: '(?=\{)|$'
+      pop: true
+    - match: '(?i)\b(?:preStart|start|preStop|stopMeasurement|message|multiplexed_message|timer|key|signal(?:_update)?|sysvar(?:_update|_change)?|envVar|errorFrame|errorActive|errorPassive|warningLimit|busOff|pdu|diag(?:Request|Response)(?:Sent|Received)?|lin[A-Za-z]+|fr[A-Z][A-Za-z]+|most[A-Z][A-Za-z]+|ethernet(?:Packet|Status)|serviceSignal)\b(?!\s*(?:::|\.))'
+      scope: keyword.control.event.capl
+      set: event-source
+    - match: '(?=\S)'
+      set: event-source
+
+  event-source:
+    - include: comments
+    - match: '(?=\{)|$'
+      pop: true
+    - include: literals
+    - match: '\b(?:CAN|LIN|FR|ETH)[0-9]+(?=\s*\.)'
+      scope: constant.language.channel.capl
+    - match: '{{ident}}(?:::{{ident}})*'
+      scope: entity.name.function.capl
+    - match: '[*-]'
+      scope: keyword.operator.capl
+    - match: '[.,()]'
+      scope: punctuation.separator.capl
+
+  literals:
+    - match: '"'
+      scope: punctuation.definition.string.begin.capl
+      push: double-string
+    - match: "'"
+      scope: punctuation.definition.string.begin.capl
+      push: single-string
+    # A trailing "x" marks an extended (29-bit) identifier.
+    - match: '(?<![\w.])(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(?:[xX]|[uUlL]+)?(?!\w)'
+      scope: constant.numeric.capl
+
+  comments:
+    - match: '//.*$'
+      scope: comment.line.double-slash.capl
+    - match: '/\*'
+      scope: comment.block.capl
+      push: block-comment
+
+  block-comment:
+    - meta_scope: comment.block.capl
+    - match: '\*/'
+      pop: true
+
+  double-string:
+    - meta_scope: string.quoted.double.capl
+    - match: '"|$'
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.capl
+
+  single-string:
+    - meta_scope: string.quoted.single.capl
+    - match: "'|$"
+      pop: true
+    - match: '\\.'
+      scope: constant.character.escape.capl

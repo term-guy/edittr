@@ -9,11 +9,15 @@ pub(super) struct GraphMenu<'a> {
     pub status: &'a Status,
     pub branches: &'a [String],
     pub busy: bool,
+    /// The selected commit, which others can be compared with.
+    pub selected: Option<&'a Commit>,
 }
 
 pub(super) enum RowAction {
     Run(HistoryAction),
     Prompt(GraphDialog),
+    /// Compare this commit with the selected one.
+    Compare(String),
 }
 
 pub(super) enum GraphDialog {
@@ -74,6 +78,11 @@ impl GraphMenu<'_> {
             })
             .inner;
         ui.separator();
+        let mut compare = false;
+        if let Some(selected) = self.selected.filter(|selected| selected.hash != commit.hash) {
+            compare = button(ui, true, format!("Compare with selected commit {}", selected.short_hash));
+            ui.separator();
+        }
         match self.vcs {
             Vcs::Git => {
                 copy(ui, "Copy commit hash", &commit.hash);
@@ -95,6 +104,9 @@ impl GraphMenu<'_> {
             }
         }
         copy(ui, "Copy author", &commit.author);
+        if compare {
+            return Some(RowAction::Compare(commit.hash.clone()));
+        }
         action
     }
 
@@ -326,6 +338,7 @@ impl App {
     pub(super) fn handle_graph_action(&mut self, action: RowAction) {
         match action {
             RowAction::Run(action) => self.run_graph_action(action),
+            RowAction::Compare(hash) => self.graph_compare = Some((0, hash)),
             RowAction::Prompt(dialog) => {
                 if matches!(dialog, GraphDialog::NameRef { .. }) {
                     self.ctx.memory_mut(|memory| memory.request_focus(ref_name_id()));
@@ -414,7 +427,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::Graph;
+    use crate::graph::{Graph, View};
     use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, Vec2};
 
     fn click(pos: Pos2, button: PointerButton) -> Vec<Event> {
@@ -446,9 +459,12 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                let out = graph.ui(ui, &View::default(), |ui, commit, reference| {
+                    action = menu.show(ui, commit, reference)
+                });
                 assert_eq!(
-                    graph.ui(ui, None, |ui, commit, reference| action = menu.show(ui, commit, reference)),
-                    None,
+                    (out.selected, out.compare),
+                    (None, None),
                     "menu interactions should not select a history row"
                 );
             },
@@ -503,6 +519,7 @@ mod tests {
             status: &status,
             branches: &["main".into(), "topic/work".into()],
             busy: false,
+            selected: None,
         };
 
         let (output, _) = render(&ctx, &graph, &menu, vec![]);
@@ -561,6 +578,7 @@ mod tests {
             status: &status,
             branches: &["main".into(), "topic/work".into()],
             busy: false,
+            selected: None,
         };
 
         for (badge, item, absent) in [
@@ -640,6 +658,7 @@ mod tests {
                 status: &status,
                 branches: &branches,
                 busy: false,
+                selected: None,
             };
             let ctx = egui::Context::default();
             let (output, _) = render(&ctx, &graph, &menu, vec![]);
@@ -678,6 +697,7 @@ mod tests {
             status: &Status::default(),
             branches: &[],
             busy: false,
+            selected: None,
         };
         let (output, _) = render(&ctx, &graph, &menu, vec![]);
         let row = label(&output, "History subject").unwrap();

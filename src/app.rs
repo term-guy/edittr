@@ -11,7 +11,10 @@ mod file_history;
 mod file_open;
 mod find;
 mod goto_line;
+mod graph_filter;
 mod graph_menu;
+mod graph_search;
+mod graph_tab;
 mod gutter;
 mod hex_view;
 mod image_view;
@@ -621,10 +624,25 @@ pub struct App {
     commit_msg: String,
     amend: bool,
 
-    graph: Option<Graph>,
+    /// Shared with background searches.
+    graph: Option<Arc<Graph>>,
     graph_sel: Option<usize>,
+    /// The commit compared with the selected one: its row when last seen, and its hash.
+    graph_compare: Option<(usize, String)>,
+    /// Scroll the graph to the selected commit.
+    graph_reveal: bool,
+    /// The details below the graph were used last: Ctrl+F finds in their diff.
+    graph_detail_active: bool,
     graph_detail: commit_view::CommitView,
-    graph_rx: Option<Receiver<Result<Graph, String>>>,
+    graph_rx: Option<Receiver<graph_filter::HistoryUpdate>>,
+    /// How many commits to load.
+    graph_limit: usize,
+    /// The limit to go back to if loading more fails.
+    graph_previous_limit: Option<usize>,
+    /// The last load failed: don't repeat it just because the end of the list is on the screen.
+    graph_more_blocked: bool,
+    graph_filter: graph_filter::State,
+    graph_search: graph_search::GraphSearch,
     settings_page: settings_page::Page,
     fps: FrameStats,
     affix: Option<affix::Affix>,
@@ -793,8 +811,16 @@ impl App {
             amend: false,
             graph: None,
             graph_sel: None,
+            graph_compare: None,
+            graph_reveal: false,
+            graph_detail_active: false,
             graph_detail: commit_view::CommitView::default(),
             graph_rx: None,
+            graph_limit: Self::INITIAL_GRAPH_LIMIT,
+            graph_previous_limit: None,
+            graph_more_blocked: false,
+            graph_filter: Default::default(),
+            graph_search: Default::default(),
             settings_page: Default::default(),
             fps: Default::default(),
             affix: None,
@@ -1194,8 +1220,14 @@ impl App {
         }
         self.graph = None;
         self.graph_sel = None;
+        self.graph_compare = None;
         self.graph_detail = commit_view::CommitView::default();
         self.graph_rx = None;
+        self.graph_limit = Self::INITIAL_GRAPH_LIMIT;
+        self.graph_previous_limit = None;
+        self.graph_more_blocked = false;
+        self.graph_filter = Default::default();
+        self.graph_search = Default::default();
         self.graph_dialog = None;
         self.diff_rx = None;
         for tab in &mut self.tabs {
@@ -1212,24 +1244,43 @@ impl App {
         }
     }
 
+    const INITIAL_GRAPH_LIMIT: usize = 2000;
+
+    /// Doubles the number of loaded commits, if there are older ones and nothing is being loaded.
+    pub(super) fn load_more_history(&mut self) {
+        if self.graph_rx.is_some() || self.graph_more_blocked || !self.graph.as_ref().is_some_and(|graph| graph.more) {
+            return;
+        }
+        let Some(limit) = self.graph_limit.checked_mul(2) else { return };
+        self.graph_previous_limit = Some(self.graph_limit);
+        self.graph_limit = limit;
+        self.load_graph(false);
+    }
+
     fn load_graph(&mut self, refresh: bool) {
         let Some((repo, vcs)) = self.repository() else { return };
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
+        let limit = self.graph_limit;
+        let show_cached = self.graph_previous_limit.is_none();
+        let mut filter = self.graph_filter.selected.clone();
         std::thread::spawn(move || {
+            let build = |page: vcs::HistoryPage| {
+                let mut graph = Graph::build(page.commits);
+                graph.more = page.more;
+                graph
+            };
             let publish_cached = |cached| {
-                let _ = tx.send(Ok(Graph::build(cached)));
-                ctx.request_repaint();
+                if show_cached {
+                    let _ = tx.send(graph_filter::HistoryUpdate::Cached(build(cached)));
+                    ctx.request_repaint();
+                }
             };
-            let result = if refresh {
-                vcs.refresh_log(&repo, 2000, publish_cached)
-            } else {
-                vcs.log(&repo, 2000, publish_cached)
-            };
-            let _ = tx.send(result.map(Graph::build));
-            drop(tx);
+            let result = vcs.history(&repo, limit, &mut filter, refresh, publish_cached);
+            let _ = tx.send(graph_filter::HistoryUpdate::Finished(result.map(|page| (build(page), filter))));
             ctx.request_repaint();
         });
+        // Replacing the receiver discards results from the previous repository, filter or limit.
         self.graph_rx = Some(rx);
     }
 
@@ -1521,26 +1572,46 @@ impl App {
                 self.refresh_vcs();
             }
         }
-        if let Some(rx) = &self.graph_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(Ok(graph)) => {
-                        self.graph_sel = self.graph_sel.and_then(|row| {
-                            let selected = &self.graph.as_ref()?.commits.get(row)?.hash;
-                            graph.commits.iter().position(|c| &c.hash == selected)
-                        });
-                        if self.graph_sel.is_none() {
-                            self.graph_detail.clear_selection();
+        while let Some(rx) = &self.graph_rx {
+            use graph_filter::HistoryUpdate;
+            let update = match rx.try_recv() {
+                Ok(update) => update,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => HistoryUpdate::Finished(Err("History load stopped".into())),
+            };
+            let graph = match update {
+                HistoryUpdate::Cached(graph) => graph,
+                HistoryUpdate::Finished(result) => {
+                    self.graph_rx = None;
+                    let previous_limit = self.graph_previous_limit.take();
+                    match result {
+                        Ok((graph, filter)) => {
+                            self.graph_filter.selected = filter;
+                            self.graph_more_blocked = false;
+                            graph
                         }
-                        self.graph = Some(graph);
-                    }
-                    Ok(Err(e)) => self.message = e,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        self.graph_rx = None;
-                        break;
+                        Err(error) => {
+                            if let Some(limit) = previous_limit {
+                                self.graph_limit = limit;
+                            }
+                            // A successful refresh or reopen allows another attempt near the end.
+                            self.graph_more_blocked = true;
+                            self.message = error;
+                            break;
+                        }
                     }
                 }
+            };
+            self.graph_sel = self.graph_sel.and_then(|row| {
+                let selected = &self.graph.as_ref()?.commits.get(row)?.hash;
+                graph.commits.iter().position(|c| &c.hash == selected)
+            });
+            if self.graph_sel.is_none() {
+                self.graph_detail.clear_selection();
+            }
+            if let Some(old) = self.graph.replace(Arc::new(graph)) {
+                // Freeing a long history takes a while.
+                std::thread::spawn(move || drop(old));
             }
         }
         let _ = self.graph_detail.poll();
@@ -3659,63 +3730,7 @@ impl App {
                     };
                     stash_definition = view.show(ui, &cx);
                 }
-                Tab::Graph => {
-                    let Some(graph) = &self.graph else {
-                        ui.label(if self.graph_rx.is_some() {
-                            "Loading history…"
-                        } else {
-                            "No history to show."
-                        });
-                        return;
-                    };
-                    let mut clicked = None;
-                    let mut action = None;
-                    let mut definition = None;
-                    let menu = self.vcs.map(|vcs| graph_menu::GraphMenu {
-                        vcs,
-                        status: &self.status,
-                        branches: &self.branches,
-                        busy: self.bg_task.is_some(),
-                    });
-                    egui::Panel::bottom("commit_detail")
-                        .resizable(true)
-                        .default_size(260.0)
-                        .show(ui, |ui| {
-                            // egui persists a panel's size from its content: a short "Loading…" or
-                            // "Select a commit" would shrink it for good (slow svn loads hit this).
-                            ui.set_min_height(ui.available_height());
-                            // The selection can outlive a shorter, reloaded history: never index blindly.
-                            let commit = self.graph_sel.and_then(|row| graph.commits.get(row));
-                            if let (Some(commit), Some(repo), Some(vcs)) = (commit, &self.repo, self.vcs) {
-                                let cx = commit_view::ViewCx {
-                                    settings: &self.settings,
-                                    highlights: &self.highlights,
-                                };
-                                definition = self.graph_detail.show(ui, commit, repo, vcs, &cx);
-                            } else {
-                                ui.colored_label(secondary_text_color(ui.visuals()), "Select a commit to see its details.");
-                            }
-                        });
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        clicked = graph.ui(ui, self.graph_sel, |ui, commit, reference| {
-                            if let Some(menu) = &menu
-                                && let Some(chosen) = menu.show(ui, commit, reference)
-                            {
-                                action = Some(chosen);
-                            }
-                        });
-                    });
-                    if clicked.is_some() && clicked != self.graph_sel {
-                        self.graph_sel = clicked;
-                        ui.ctx().request_repaint();
-                    }
-                    if let Some((path, text, idx)) = definition {
-                        self.go_to_definition_in(&path, &text, idx, ui.ctx());
-                    }
-                    if let Some(action) = action {
-                        self.handle_graph_action(action);
-                    }
-                }
+                Tab::Graph => self.graph_tab(ui),
             }
         }
         if let Some(p) = open_path {
@@ -4366,6 +4381,7 @@ fn language_name(ext: &str) -> &'static str {
         "ps1" | "psm1" | "psd1" => "PowerShell",
         "Dockerfile" | "dockerfile" | "Containerfile" | "containerfile" => "Dockerfile",
         "sql" => "SQL",
+        "can" | "cin" => "CAPL",
         _ => "Plain Text",
     }
 }
@@ -5796,6 +5812,7 @@ mod tests {
             ("jsx", "JavaScript React"),
             ("yml", "YAML"),
             ("zsh", "Shell"),
+            ("can", "CAPL"),
             ("", "Plain Text"),
             ("unknown", "Plain Text"),
         ] {

@@ -410,3 +410,93 @@ fn discards_a_folder_in_one_batch() {
     assert_eq!(fs::read_to_string(repo.join("keep.rs")).unwrap(), "outside the folder\n");
     fs::remove_dir_all(&repo).ok();
 }
+
+#[test]
+fn the_graph_lists_commits_of_all_branches_by_date() {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let repo = TestRepo(std::env::temp_dir().join(format!("edittr-git-order-{}-{unique}", std::process::id())));
+    fs::create_dir(&repo.0).unwrap();
+    let git = |args: &[&str]| run(&repo.0, args).unwrap();
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test Author"]);
+    git(&["config", "user.email", "author@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.hooksPath", ".git/test-hooks"]);
+    for mut filter in [
+        HistoryFilter::All,
+        HistoryFilter::Current,
+        HistoryFilter::Picked([b"refs/heads/deleted".to_vec()].into()),
+    ] {
+        let page = Vcs::Git.history(&repo.0, 2, &mut filter, false, |_| unreachable!()).unwrap();
+        assert!(page.commits.is_empty());
+        assert!(!page.more);
+        assert!(!matches!(filter, HistoryFilter::Picked(_)));
+    }
+    let commit = |subject: &str, date: &str| {
+        // The author date stays behind, as after a rebase.
+        let status = cmd(&repo.0)
+            .args(["commit", "-q", "--allow-empty", "-m", subject, "--date", "2020-01-01T00:00:00Z"])
+            .env("GIT_COMMITTER_DATE", date)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    commit("base", "2024-01-01T10:00:00Z");
+    git(&["branch", "topic"]);
+    commit("main 1", "2024-01-02T10:00:00Z");
+    commit("main 2", "2024-01-04T10:00:00Z");
+    git(&["switch", "-q", "topic"]);
+    // 18:00 there, but an hour before "main 2".
+    commit("topic 1", "2024-01-04T18:00:00+0900");
+    commit("topic 2", "2024-01-05T10:00:00Z");
+
+    let commits = log(&repo.0, 10).unwrap();
+    let subjects: Vec<_> = commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["topic 2", "main 2", "topic 1", "main 1", "base"]);
+    assert!(commits.is_sorted_by(|a, b| a.date >= b.date), "{commits:?}");
+    assert!(
+        commits
+            .iter()
+            .all(|c| c.date.starts_with("2024-01-0") || c.date.starts_with("2023-12-31"))
+    );
+
+    let page = |limit, filter: &mut HistoryFilter| Vcs::Git.history(&repo.0, limit, filter, false, |_| unreachable!()).unwrap();
+    let subjects = |commits: Vec<Commit>| commits.into_iter().map(|c| c.subject).collect::<Vec<_>>();
+    let truncated = page(4, &mut HistoryFilter::All);
+    assert!(truncated.more);
+    assert_eq!(subjects(truncated.commits), ["topic 2", "main 2", "topic 1", "main 1"]);
+    let exact = page(5, &mut HistoryFilter::All);
+    assert!(!exact.more);
+    assert_eq!(exact.commits.len(), 5);
+    assert!(page(2, &mut HistoryFilter::Current).more);
+    let current = page(3, &mut HistoryFilter::Current);
+    assert!(!current.more);
+    assert_eq!(subjects(current.commits), ["topic 2", "topic 1", "base"]);
+
+    let local = "refs/heads/-feature,(eins)";
+    let remote = "refs/remotes/origin/topic";
+    git(&["update-ref", local, "main"]);
+    git(&["update-ref", remote, "HEAD"]);
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", remote]);
+    let names = branch_refs(&repo.0).unwrap();
+    assert!(names.iter().any(|name| name == local.as_bytes()));
+    assert!(names.iter().any(|name| name == remote.as_bytes()));
+    assert!(!names.iter().any(|name| name == b"refs/remotes/origin/HEAD"));
+
+    let picks = |refs: &[&str]| HistoryFilter::Picked(refs.iter().map(|name| name.as_bytes().to_vec()).collect());
+    let mut picked = picks(&[local, remote, "refs/heads/deleted"]);
+    assert_eq!(subjects(page(10, &mut picked).commits), subjects(commits.clone()));
+    assert_eq!(picked, picks(&[local, remote]));
+    git(&["update-ref", "-d", remote]);
+    assert_eq!(subjects(page(10, &mut picked).commits), ["main 2", "main 1", "base"]);
+    assert_eq!(picked, picks(&[local]));
+    git(&["update-ref", "-d", local]);
+    assert_eq!(subjects(page(10, &mut picked).commits), subjects(commits));
+    assert_eq!(picked, HistoryFilter::All);
+
+    git(&["switch", "--detach", "main"]);
+    assert_eq!(
+        subjects(page(10, &mut HistoryFilter::Current).commits),
+        ["main 2", "main 1", "base"]
+    );
+}

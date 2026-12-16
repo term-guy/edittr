@@ -2497,7 +2497,7 @@ pub fn comment_token(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
         | "java" | "cs" | "swift" | "kt" | "kts" | "scala" | "dart" | "zig" | "php" | "jsonc" | "proto" | "glsl" | "wgsl" | "scss"
-        | "less" | "sass" => "//",
+        | "less" | "sass" | "can" | "cin" => "//",
         "py" | "pyi" | "sh" | "bash" | "zsh" | "fish" | "rb" | "toml" | "yaml" | "yml" | "pl" | "r" | "cmake" | "CMakeLists.txt" | "mk"
         | "conf" | "ini" | "dockerfile" | "Dockerfile" | "Containerfile" | "containerfile" | "nix" | "ex" | "exs" | "jl" | "ps1"
         | "psm1" | "psd1" | "tf" | "tfvars" | "hcl" | "nomad" | "graphql" | "gql" | "graphqls" => "#",
@@ -3135,6 +3135,7 @@ mod tests {
         assert_eq!(detect_indent("a\nb\n", 2), "  ");
         assert_eq!(comment_token("rs"), Some("//"));
         assert_eq!(comment_token("py"), Some("#"));
+        assert_eq!(comment_token("can"), Some("//"));
         assert_eq!(comment_token("md"), None);
     }
 

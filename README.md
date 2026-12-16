@@ -6,7 +6,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 
 ### Editor
 
-- **Fast on any file size**: a custom editor widget that only lays out the visible lines, with incremental syntax highlighting for most languages, so typing stays smooth in files with tens of thousands of lines
+- **Fast on any file size**: a custom editor widget that only lays out the visible lines, with incremental syntax highlighting for most languages (also CAPL scripts, `.can` and `.cin`), so typing stays smooth in files with tens of thousands of lines
 - **Multiple cursors**: `Alt+click` adds a cursor, `Ctrl/Cmd+D` selects the next occurrence, and middle-click drag makes a column selection; typing edits every line at once
 - **Editing helpers**: smart indentation (detected from the file or `.editorconfig`), `Tab` / `Shift+Tab` indent, `Ctrl/Cmd+/` toggles comments, undo/redo grouped by typing pauses
 - **Code folding** by indentation (`Ctrl/Cmd+Alt+[` / `]`, or the gutter arrows)
@@ -73,7 +73,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Git and Subversion**, detected automatically. Large working copies stay fast: tested with 20,000 files and 8,000 pending changes
 - Staged and unstaged changes as a list or a tree (remembered), stage/unstage/discard per file, per folder (with a confirmation) or all, commit / amend, switch branches, fetch / pull (fast-forward only) / push
 - **Diffs** side by side or inline. For working-copy changes the right side is the real editor: edit, undo and save right there, with the changes recomputed as you type. **Ignore line endings** (on by default) hides CRLF/LF-only differences
-- **Graph and history**: branch lanes, merges, branch and tag labels in their lane's color. Selecting a commit shows its changed files as a tree with each file's diff (side by side or inline). Right-click a commit or a branch/tag label to check out, create a branch or tag, reset (soft/mixed/hard), cherry-pick, revert, merge, delete a branch, or copy the hash, message, author or ref name. For Subversion, the log and blame are cached so the server isn't asked again, and history times are shown in local time
+- **Graph and history**: the commits of all branches, newest first, with branch lanes, merges, branch and tag labels in their branch's color, and a first row for uncommitted changes. Older commits load while scrolling. Show all branches, the current one or the ones you pick; find commits by message, author, hash, branch or tag (Ctrl/Cmd+F); move with the arrow keys, Page Up/Down, Home and End. Ctrl/Cmd+click a second commit to compare the two. Selecting a commit shows its changed files as a tree with each file's diff (side by side or inline). Right-click a commit or a branch/tag label to check out, create a branch or tag, reset (soft/mixed/hard), cherry-pick, revert, merge, delete a branch, or copy the hash, message, author or ref name. For Subversion, the log and blame are cached so the server isn't asked again, and history times are shown in local time
 - **File history**: the commits that changed a file (following renames), or only the selected lines (`git log -L`); pick one to see its change side by side. From the Explorer, tab or editor right-click menu, or the command palette
 - A **background watcher** keeps the Explorer colors and Source Control view up to date when files or the repository change outside the editor
 
