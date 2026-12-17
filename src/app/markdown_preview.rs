@@ -20,6 +20,17 @@ pub(super) struct Preview {
     editing: Option<Editing>,
     /// An edit made in the preview, applied to the document by the app.
     change: Option<Change>,
+    held: Option<Held>,
+}
+
+/// Blocks that contain the ends of the text selection. egui drops a selection as soon as one of
+/// its ends isn't laid out, so these are laid out (hidden) also when they are scrolled away.
+#[derive(Clone)]
+struct Held {
+    /// The blocks on screen when the mouse was pressed.
+    anchor: Range<usize>,
+    /// The blocks on screen when the drag last moved the other end.
+    head: Range<usize>,
 }
 
 struct Editing {
@@ -391,6 +402,31 @@ impl Preview {
         if let Some(offset) = linked {
             area = area.vertical_scroll_offset(offset);
         }
+        let selection = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>();
+        let has_selection = selection.lock().has_selection();
+        let (pressed, dragging, shift, copying, pointer) = ui.input(|i| {
+            (
+                i.pointer.any_pressed(),
+                i.pointer.any_down() || i.pointer.any_released(),
+                i.modifiers.shift,
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut)),
+                i.pointer.interact_pos(),
+            )
+        });
+        if !has_selection && !dragging {
+            self.held = None;
+        }
+        // The text between the ends is only needed to copy it.
+        let copying = copying && has_selection;
+        let held = self.held.clone().map_or([0..0, 0..0], |Held { anchor, head }| {
+            if copying {
+                [anchor.start.min(head.start)..anchor.end.max(head.end), 0..0]
+            } else if anchor.start <= head.start {
+                [anchor, head]
+            } else {
+                [head, anchor]
+            }
+        });
         let result = area.show_viewport(ui, |ui, viewport| {
             let first = self
                 .offsets
@@ -404,7 +440,22 @@ impl Preview {
             let top = ui.cursor().min.y;
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
+            let mut done = 0;
+            for range in &held {
+                let range = range.start.max(done)..range.end.min(first);
+                if !range.is_empty() {
+                    done = range.end;
+                    let mut y = self.offsets[range.start];
+                    if copying {
+                        // Heights may still be estimates: stay clear of the visible blocks, as egui
+                        // puts line breaks in the copied text by position.
+                        y -= self.offsets[first] - y + 1000.0;
+                    }
+                    self.hidden_blocks(ui, range, top + y, path);
+                }
+            }
             ui.add_space(self.offsets[first]);
+            let mut over_text = false;
             let mut delta = 0.0;
             let double_click = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
             for i in first..end {
@@ -422,11 +473,16 @@ impl Preview {
                     }
                     _ => {
                         let mut task = false;
-                        block_ui(ui, &self.blocks[i], path, &mut self.images, &mut task);
+                        let builder = egui::UiBuilder::new().scope_id(block_id(self.doc, i));
+                        ui.scope_builder(builder, |ui| {
+                            block_ui(ui, &self.blocks[i], path, &mut self.images, &mut task);
+                        });
                         let rect = egui::Rect::from_min_max(
                             egui::pos2(ui.min_rect().left(), y),
                             egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
                         );
+                        over_text |= !matches!(self.blocks[i].content, Content::Rule | Content::Image { .. })
+                            && pointer.is_some_and(|p| rect.y_range().contains(p.y));
                         if task && let Some(toggled) = text.lines().nth(line).and_then(toggle_task) {
                             self.change = Some(Change {
                                 lines: line..line + 1,
@@ -464,6 +520,34 @@ impl Preview {
                     *offset += delta;
                 }
             }
+            let mut done = end;
+            for range in &held {
+                let range = range.start.max(done)..range.end.min(self.blocks.len());
+                if !range.is_empty() {
+                    done = range.end;
+                    let y = self.offsets[range.start];
+                    self.hidden_blocks(ui, range, top + y, path);
+                }
+            }
+            if dragging {
+                let visible = first..end;
+                match &mut self.held {
+                    Some(held) if !pressed || shift => {
+                        held.head = if over_text {
+                            visible
+                        } else {
+                            // Over an image or a gap the end may stay in a block that is scrolled away.
+                            held.head.start.min(first)..held.head.end.max(end)
+                        };
+                    }
+                    held => {
+                        *held = Some(Held {
+                            anchor: visible.clone(),
+                            head: visible,
+                        });
+                    }
+                }
+            }
             ui.add_space((top + self.offsets.last().copied().unwrap_or_default() - ui.cursor().min.y).max(0.0));
         });
         let scroll = result.state.clamped_offset().y;
@@ -482,6 +566,42 @@ impl Preview {
         let end = self.blocks.get(i + 1).map_or(start + 1.0, |b| b.line as f32);
         Some(egui::lerp(start..=end, fraction))
     }
+
+    /// Lays out blocks outside the visible part, at `y`, for the text selection only:
+    /// nothing is painted, reacts to the mouse or takes space.
+    fn hidden_blocks(&mut self, ui: &mut egui::Ui, blocks: Range<usize>, y: f32, path: &Path) {
+        let mut rect = ui.max_rect();
+        rect.min.y = y;
+        rect.max.y = y;
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ui.set_clip_rect(egui::Rect::from_min_size(egui::pos2(-1e6, -1e6), egui::Vec2::ZERO));
+        for i in blocks {
+            // An image has no text, and showing it would load it.
+            if !matches!(self.blocks[i].content, Content::Image { .. }) {
+                let builder = egui::UiBuilder::new().scope_id(block_id(self.doc, i));
+                ui.scope_builder(builder, |ui| {
+                    block_ui(ui, &self.blocks[i], path, &mut self.images, &mut false);
+                });
+            }
+        }
+    }
+}
+
+/// The same while scrolling, unlike egui's automatic ids, which depend on the blocks laid out
+/// before: the text selection refers to widgets by id.
+fn block_id(doc: u64, i: usize) -> egui::Id {
+    egui::Id::unique(("markdown-preview-block", doc, i))
+}
+
+/// Selectable text. Unlike `ui.label`, it stays part of the selection when it is out of view.
+fn selectable_label(ui: &mut egui::Ui, text: RichText) {
+    let (pos, galley, response) = egui::Label::new(text).wrap().selectable(true).layout_in_ui(ui);
+    let color = ui.visuals().text_color();
+    egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, pos, galley, color, egui::Stroke::NONE);
 }
 
 fn estimate(block: &Block, width: f32) -> f32 {
@@ -581,7 +701,7 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images, 
                         return;
                     }
                 };
-                ui.label(RichText::new(text).size(14.0));
+                selectable_label(ui, RichText::new(text).size(14.0));
             });
             ui.add_space(3.0);
         }
@@ -599,9 +719,9 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, path: &Path, images: &mut Images, 
                         .inner_margin(8.0)
                         .show(ui, |ui| {
                             if !language.is_empty() {
-                                ui.weak(language);
+                                selectable_label(ui, RichText::new(language).weak());
                             }
-                            ui.add(egui::Label::new(RichText::new(text.trim_end_matches('\n')).monospace()).wrap());
+                            selectable_label(ui, RichText::new(text.trim_end_matches('\n')).monospace());
                         });
                 }
                 Content::Table { align, header, cells } => {
@@ -909,5 +1029,99 @@ mod tests {
         assert!(!labels.contains(&"Paragraph 000"));
         assert!(labels.len() < 40);
         frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn selection_survives_scrolling() {
+        let table = (0..300).map(|i| format!("| name {i:03} | value {i:03} |\n")).collect::<String>();
+        let table = format!("| a | b |\n|---|---|\n{table}");
+        let code = (0..150).map(|i| format!("```c\nname {i:03}\n```\n\n")).collect::<String>();
+        for (text, pages) in [(&table, 20), (&code, 20)] {
+            // Down while dragging, then up and down again after the release.
+            let mut preview = Preview {
+                version: Some(0),
+                blocks: markdown::parse(text),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.1;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420.0, 260.0))),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| preview.show(ui, Path::new("sample.md"), text, 0));
+                    },
+                );
+                output.textures_delta.clear();
+                let texts: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| clipped.clip_rect.is_positive())
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                        _ => None,
+                    })
+                    .collect();
+                let copied = output.platform_output.commands.iter().find_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                });
+                (texts, copied)
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let wheel = |y| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, y),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Default::default(),
+            };
+            frame(vec![]);
+            let (texts, _) = frame(vec![]);
+            let start = texts.iter().find(|(text, _)| text == "name 001").unwrap().1.left_center();
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![button(start, true)]);
+            let pos = start + egui::vec2(25.0, 60.0);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for _ in 0..pages {
+                frame(vec![wheel(-200.0)]);
+            }
+            for _ in 0..10 {
+                frame(vec![]);
+            }
+            frame(vec![button(pos, false)]);
+            let (_, copied) = frame(vec![egui::Event::Copy]);
+            let expected = copied.expect("selected while scrolling");
+            let names: Vec<usize> = expected
+                .lines()
+                .filter_map(|line| line.strip_prefix("name ")?.get(..3)?.parse().ok())
+                .collect();
+            assert!(names.len() > 50, "{expected}");
+            assert!(names.iter().copied().eq(1..=names.len()), "{names:?}");
+            for direction in [200.0, -200.0] {
+                for _ in 0..60 {
+                    frame(vec![wheel(direction)]);
+                }
+                let (texts, copied) = frame(vec![egui::Event::Copy]);
+                assert_eq!(copied.as_deref(), Some(expected.as_str()));
+                assert!(texts.len() < 80, "{}", texts.len());
+            }
+            // A click elsewhere ends the selection and what was kept for it.
+            frame(vec![button(pos, true)]);
+            frame(vec![button(pos, false)]);
+            let (_, copied) = frame(vec![egui::Event::Copy]);
+            assert_ne!(copied, Some(expected));
+        }
     }
 }
