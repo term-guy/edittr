@@ -506,19 +506,16 @@ struct QuickOpen {
 
 #[derive(Default)]
 struct QuickOpenFiles {
-    paths: Vec<PathBuf>,
+    /// Root-relative, with `/` on every system.
+    paths: Vec<String>,
     lower: Vec<String>,
 }
 
 impl QuickOpenFiles {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        let lower = paths
-            .iter()
-            .map(|path| {
-                let lower = path.to_string_lossy().to_lowercase();
-                if cfg!(windows) { lower.replace('\\', "/") } else { lower }
-            })
-            .collect();
+    fn new(paths: Vec<String>) -> Self {
+        // Recent files come with Windows' `\`, version control lists with `/`.
+        let paths: Vec<_> = paths.into_iter().map(workspace::with_slashes).collect();
+        let lower = paths.iter().map(|path| path.to_lowercase()).collect();
         Self { paths, lower }
     }
 }
@@ -2062,7 +2059,7 @@ impl App {
         let ctx = self.ctx.clone();
         let files_rx = background(&self.ctx, move || {
             crate::session::validate_recent_files(&root, &mut recent);
-            let paths = recent.iter().map(PathBuf::from).collect();
+            let paths = recent.iter().map(|path| path.to_string_lossy().into_owned()).collect();
             if recent_tx.send(QuickOpenFiles::new(paths)).is_err() {
                 return QuickOpenFiles::default();
             }
@@ -2071,7 +2068,6 @@ impl App {
             let paths = all_project_files(&root, vcs, &ignored)
                 .into_iter()
                 .filter(|path| !recent.contains(Path::new(path)))
-                .map(PathBuf::from)
                 .collect();
             QuickOpenFiles::new(paths)
         });
@@ -3997,7 +3993,8 @@ impl App {
                     let rerank = q.matched_query.as_deref() != Some(q.query.as_str());
                     if rerank {
                         // `name:183` / `name:183-190`: rank by the name part only.
-                        q.matches = fuzzy_filter(&q.files.lower, name, QUICK_OPEN_LIMIT, Some(q.recent_count));
+                        let name = workspace::with_slashes(name.to_owned());
+                        q.matches = fuzzy_filter(&q.files.lower, &name, QUICK_OPEN_LIMIT, Some(q.recent_count));
                         q.selected = q.selected.min(q.matches.len().saturating_sub(1));
                         q.matched_query = Some(q.query.clone());
                     }
@@ -4031,7 +4028,7 @@ impl App {
                             }
                             for i in range {
                                 let path = &q.files.paths[q.matches[i]];
-                                if path_row(ui, &path.to_string_lossy(), i == q.selected, row_height).clicked() {
+                                if path_row(ui, path, i == q.selected, row_height).clicked() {
                                     chosen = Some(path.clone());
                                 }
                             }
@@ -5749,6 +5746,22 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(super::fuzzy_filter(&lower, ".env", 10, Some(0)).first(), Some(&2));
+    }
+
+    #[test]
+    fn file_search_shows_one_kind_of_separator() {
+        // A recent file as the system writes it, then one as git lists it.
+        let recent = std::path::Path::new("src")
+            .join("app")
+            .join("Main.c")
+            .to_string_lossy()
+            .into_owned();
+        let files = super::QuickOpenFiles::new(vec![recent, "src/app/other.c".into()]);
+        assert_eq!(files.paths, ["src/app/Main.c", "src/app/other.c"]);
+        assert_eq!(files.lower, ["src/app/main.c", "src/app/other.c"]);
+        // On Windows `\` separates folders; elsewhere it belongs to the name.
+        let typed = if cfg!(windows) { "src/a.c" } else { r"src\a.c" };
+        assert_eq!(crate::workspace::with_slashes(r"src\a.c".into()), typed);
     }
 
     #[test]

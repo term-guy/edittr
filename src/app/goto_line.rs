@@ -2,6 +2,8 @@
 
 use super::{App, Tab};
 use eframe::egui::{self, Key, Modifiers};
+use regex::Regex;
+use std::sync::LazyLock;
 
 #[derive(Default)]
 pub(super) struct GotoLine {
@@ -21,7 +23,8 @@ fn parse(text: &str) -> Option<(usize, usize)> {
 }
 
 /// A line (and column, or line range) at the end of a Go to file query, 0-based:
-/// `file.c:183`, `file.c:183:5`, `file.c:183-190` (also `–` and `—`).
+/// `file.c:183`, `file.c:183:5`, `file.c:183-190` (also `–` and `—`), or as in repository
+/// links: `file.c#L183`, `file.c#L183C5`, `file.c#L183-L190`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LineTarget {
     pub(super) line: usize,
@@ -30,10 +33,25 @@ pub(super) struct LineTarget {
     pub(super) end: Option<usize>,
 }
 
+/// The `#L…` end of a query, also while it is still being typed (`#L`, `#L183-L`), so the
+/// matches stay in the list.
+static FRAGMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)#L(?:(\d+)(?:C(\d*))?(?:\s*[-\u{2013}\u{2014}]\s*(?:L?(\d*)(?:C\d*)?)?)?)?$").unwrap());
+
 /// Split `query` into the file-name part and an optional line target. Only a suffix
 /// after the last `:` that is all line syntax counts, so `C:\x` stays a name.
 pub(super) fn split_line_target(query: &str) -> (&str, Option<LineTarget>) {
     let query = query.trim();
+    let number = |s: &str| s.trim().parse::<usize>().ok().map(|n| n.max(1) - 1);
+    if let Some(m) = FRAGMENT.captures(query) {
+        let part = |i: usize| m.get(i).and_then(|n| number(n.as_str()));
+        let target = part(1).map(|line| LineTarget {
+            line,
+            col: part(2).unwrap_or(0),
+            end: part(3).filter(|&e| e > line),
+        });
+        return (&query[..m.get(0).map_or(query.len(), |m| m.start())], target);
+    }
     let Some(colon) = query.rfind(':') else { return (query, None) };
     // `file:183:5`: the column comes after a second colon.
     let (name, rest) = match query[..colon].rfind(':') {
@@ -44,7 +62,6 @@ pub(super) fn split_line_target(query: &str) -> (&str, Option<LineTarget>) {
     if rest.is_empty() {
         return (name, None);
     }
-    let number = |s: &str| s.trim().parse::<usize>().ok().map(|n| n.max(1) - 1);
     let (head, end) = match rest.split_once(['-', '\u{2013}', '\u{2014}']) {
         Some((head, end)) => match number(end) {
             Some(end) => (head, Some(end)),
@@ -269,6 +286,27 @@ mod tests {
         assert_eq!(split_line_target("main.c:"), ("main.c", None));
         // A range ending before it starts is just its first line.
         assert_eq!(split_line_target("a.c:10-3"), ("a.c", t(9, 0, None)));
+    }
+
+    #[test]
+    fn splits_lines_written_as_in_repository_links_off_file_queries() {
+        let t = |line, col, end| Some(LineTarget { line, col, end });
+        assert_eq!(split_line_target("file.c#L124"), ("file.c", t(123, 0, None)));
+        assert_eq!(split_line_target(" src/file.c#l124 "), ("src/file.c", t(123, 0, None)));
+        assert_eq!(split_line_target(r"C:\p\file.c#L124"), (r"C:\p\file.c", t(123, 0, None)));
+        assert_eq!(split_line_target("file.c#L12C5"), ("file.c", t(11, 4, None)));
+        assert_eq!(split_line_target("file.c#L12-L20"), ("file.c", t(11, 0, Some(19))));
+        assert_eq!(split_line_target("file.c#L12-20"), ("file.c", t(11, 0, Some(19))));
+        assert_eq!(split_line_target("file.c#L12C5-L20C3"), ("file.c", t(11, 4, Some(19))));
+        assert_eq!(split_line_target("file.c#L20-L12"), ("file.c", t(19, 0, None)));
+        assert_eq!(split_line_target("#L42"), ("", t(41, 0, None)));
+        // Still being typed.
+        assert_eq!(split_line_target("file.c#L"), ("file.c", None));
+        assert_eq!(split_line_target("file.c#L12-L"), ("file.c", t(11, 0, None)));
+        // A `#` in a name.
+        assert_eq!(split_line_target("C#"), ("C#", None));
+        assert_eq!(split_line_target("C#/Lib.cs"), ("C#/Lib.cs", None));
+        assert_eq!(split_line_target("C#/Lib.cs:7"), ("C#/Lib.cs", t(6, 0, None)));
     }
 
     #[test]

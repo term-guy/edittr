@@ -230,8 +230,13 @@ pub fn is_ignored(rel: &str, ignored: &[String]) -> bool {
 }
 
 pub fn relative_path(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?.to_string_lossy();
-    Some(if cfg!(windows) { rel.replace('\\', "/") } else { rel.into_owned() })
+    Some(with_slashes(path.strip_prefix(root).ok()?.to_string_lossy().into_owned()))
+}
+
+/// `path` with `/` between its folders, as edittr shows paths in a project on every system.
+/// Elsewhere than on Windows, a `\` is part of a name and stays.
+pub fn with_slashes(path: String) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path }
 }
 
 pub fn valid_folder(rel: &str) -> bool {

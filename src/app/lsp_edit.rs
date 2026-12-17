@@ -574,10 +574,8 @@ impl App {
                             for row in &plan.rows[rows] {
                                 let rel = root
                                     .as_deref()
-                                    .and_then(|root| row.path.strip_prefix(root).ok())
-                                    .unwrap_or(&row.path)
-                                    .display()
-                                    .to_string();
+                                    .and_then(|root| crate::workspace::relative_path(root, &row.path))
+                                    .unwrap_or_else(|| row.path.display().to_string());
                                 ui.allocate_ui(egui::vec2(ui.available_width(), row_h), |ui| {
                                     ui.horizontal_centered(|ui| {
                                         ui.weak(format!("{rel}:{}", row.line + 1));

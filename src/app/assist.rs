@@ -667,10 +667,8 @@ impl App {
                             for row in &r.rows[range] {
                                 let rel = root
                                     .as_deref()
-                                    .and_then(|root| row.path.strip_prefix(root).ok())
-                                    .unwrap_or(&row.path)
-                                    .display()
-                                    .to_string();
+                                    .and_then(|root| crate::workspace::relative_path(root, &row.path))
+                                    .unwrap_or_else(|| row.path.display().to_string());
                                 let label = format!("{rel}:{}  {}", row.line + 1, row.text);
                                 if ui.selectable_label(false, RichText::new(label).monospace()).clicked() {
                                     open = Some((row.path.clone(), row.line, row.cols.clone()));
