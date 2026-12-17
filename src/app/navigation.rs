@@ -351,6 +351,7 @@ impl App {
             }
             Command::CloseTerminal => self.close_terminal(),
             Command::ClearTerminal => self.clear_terminal(),
+            Command::MoveTerminal => self.move_current_terminal(),
             Command::RunInTerminal => self.run_in_terminal(),
             Command::RunTask => self.run_task(),
             Command::RunBuildTask => self.run_build_task(),

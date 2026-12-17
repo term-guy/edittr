@@ -35,6 +35,7 @@ const STEPS: &[&str] = &[
     "find-replace",
     "command-palette",
     "terminal",
+    "terminal-tab",
     "run-task",
     "task-problems",
     "source-control",
@@ -394,7 +395,9 @@ impl Tour {
                 app.picker = None;
                 app.terminal_for_tour(TERMINAL_DEMO);
             }
+            "terminal-tab" => app.move_current_terminal(),
             "run-task" => {
+                app.move_current_terminal();
                 let _ = std::fs::create_dir_all(self.demo.join(".vscode"));
                 let _ = std::fs::write(self.demo.join(".vscode/tasks.json"), TASKS);
                 app.run_task();
@@ -406,7 +409,7 @@ impl Tour {
             }
             "source-control" => {
                 while let Some(id) = app.terminals.active().map(|tab| tab.id) {
-                    app.terminals.close(&app.ctx.clone(), id);
+                    app.end_terminal(id);
                 }
                 app.picker = None;
                 app.side = Side::Changes;

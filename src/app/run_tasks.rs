@@ -94,8 +94,7 @@ impl App {
     pub(super) fn stop_task(&mut self) {
         let running = |tab: &&super::terminals::TerminalTab| tab.task.is_some() && tab.term.running();
         let tab = self
-            .terminals
-            .active()
+            .current_terminal()
             .filter(running)
             .or_else(|| self.terminals.tabs.iter().rev().find(running));
         match tab.map(|tab| tab.id) {
@@ -317,7 +316,7 @@ impl App {
             if task.background && run.label != task.label {
                 return Ok(id); // A watcher another task needs: already there.
             }
-            self.terminals.reveal(&self.ctx, id, false);
+            self.reveal_terminal(id, false);
             return Err(format!("Task \"{}\" is already running", task.label));
         }
         let spawn = tasks::resolve(task, &run.cx)?;
@@ -364,13 +363,18 @@ impl App {
         let id = self
             .terminals
             .add(task.label.clone(), Some(task.label.clone()), term, previous.map(|(id, _)| id));
-        if let Some((id, _)) = previous {
-            self.tasks.matchers.remove(&id);
+        if let Some((old, _)) = previous {
+            self.tasks.matchers.remove(&old);
+            for tab in &mut self.tabs {
+                if matches!(tab, Tab::Terminal(t) if *t == old) {
+                    *tab = Tab::Terminal(id);
+                }
+            }
         }
         self.tasks.matchers.insert(id, matching);
         self.problems.set_task(&task.label, ByPath::new());
         match task.presentation.reveal {
-            Reveal::Always => self.terminals.reveal(&self.ctx, id, task.presentation.focus),
+            Reveal::Always => self.reveal_terminal(id, task.presentation.focus),
             Reveal::Silent | Reveal::Never => {}
         }
         Ok(id)
@@ -420,13 +424,13 @@ impl App {
             true
         });
         for id in failed {
-            self.terminals.reveal(&self.ctx, id, false);
+            self.reveal_terminal(id, false);
         }
         self.tasks.close.append(&mut done);
         // A run still looks at the exit code of its tabs.
         if self.tasks.runs.is_empty() {
             for id in std::mem::take(&mut self.tasks.close) {
-                self.terminals.close(&self.ctx, id);
+                self.end_terminal(id);
             }
         }
     }
@@ -580,12 +584,18 @@ mod tests {
         let problem = &app.diagnostics_for(&dir.join("main.c"))[0];
         assert_eq!((problem.line, problem.col_start, problem.message.as_str()), (2, 6, "no such thing"));
 
-        // "after" needs "build", which fails: it must not run. Tabs are reused.
+        // "after" needs "build", which fails: it must not run. Tabs are reused, also in the editor.
+        let build = app.terminals.tabs.iter().find(|tab| tab.name == "build").unwrap().id;
+        app.move_terminal(build);
         app.run_task_by_label("after".into());
         run(&mut app, "after", |app| app.tasks.loading.is_none() && app.tasks.runs.is_empty());
         assert_eq!(std::fs::read_to_string(dir.join("order")).unwrap(), "one\ntwo\n");
         assert!(app.message.contains("failed"), "{}", app.message);
         assert_eq!(app.terminals.tabs.len(), 2);
+        let again = app.terminals.tabs.iter().find(|tab| tab.name == "build").unwrap().id;
+        assert!(again != build && matches!(app.tabs[..], [Tab::Terminal(id)] if id == again));
+        app.move_terminal(again);
+        assert!(app.tabs.is_empty());
 
         // Without its folder a task must not run somewhere else.
         app.run_task_by_label("lost".into());
@@ -596,7 +606,7 @@ mod tests {
         // A clicked file is found by the end of its path, at its line.
         std::fs::create_dir_all(dir.join("fw/Source")).unwrap();
         std::fs::write(dir.join("fw/Source/test.c"), "a\nb\nc\n").unwrap();
-        app.open_terminal_file("Source/test.c".into(), 2, 0);
+        app.open_terminal_file(app.terminals.tabs[0].id, "Source/test.c".into(), 2, 0);
         run(&mut app, "link", |app| !app.tabs.is_empty() || !app.open_jobs.is_empty());
         for _ in 0..400 {
             app.poll_background(&app.ctx.clone());
@@ -612,7 +622,7 @@ mod tests {
 
         // Closing the tab takes its problems away.
         let id = app.terminals.tabs.iter().find(|tab| tab.name == "build").unwrap().id;
-        app.terminals.reveal(&app.ctx.clone(), id, false);
+        app.reveal_terminal(id, false);
         app.close_terminal();
         run(&mut app, "cleared", |app| app.problems.badge_count() == 0);
         drop(app);

@@ -29,7 +29,7 @@ impl Tab {
             Tab::FileHistory(history) => Some(&history.path),
             Tab::Hex(view) => Some(&view.path),
             Tab::Image(view) => Some(&view.path),
-            Tab::Graph | Tab::Stash(_) | Tab::Settings => None,
+            Tab::Graph | Tab::Stash(_) | Tab::Settings | Tab::Terminal(_) => None,
         }
     }
 }

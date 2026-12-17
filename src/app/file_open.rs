@@ -139,21 +139,18 @@ impl App {
         if !hovering && dropped.is_empty() {
             return;
         }
-        let terminal = self.terminals.drop_area().filter(|area| match pointer() {
-            Some(at) => area.contains(at),
-            None => self.terminals.focused(ctx),
-        });
+        let terminal = self.terminals.drop_target(ctx, pointer());
         if hovering {
             match terminal {
-                Some(area) => drop_hint(ctx, area, "Drop to paste the path"),
+                Some((_, area)) => drop_hint(ctx, area, "Drop to paste the path"),
                 None => drop_hint(ctx, ctx.content_rect(), "Drop to open (a folder opens as the project)"),
             }
             // Moving the pointer doesn't wake the window during such a drag.
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        if terminal.is_some() {
+        if let Some((id, _)) = terminal {
             if !dropped.is_empty() {
-                self.drop_in_terminal(&dropped);
+                self.drop_in_terminal(id, &dropped);
                 // The keyboard is still with the program the files come from.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }

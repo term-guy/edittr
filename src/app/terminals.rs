@@ -1,4 +1,5 @@
-//! The terminal panel below the editor: shells and running tasks in tabs.
+//! Terminals, shells and running tasks: in the panel below the editor, or each in a tab
+//! among the files.
 
 use super::file_open::drop_hint;
 use super::{App, Confirm, Tab, all_project_files, background};
@@ -16,18 +17,23 @@ const SHORT_LIVED: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Terminals {
+    /// Whether the bottom panel is shown.
     pub(super) open: bool,
+    /// Those in the panel and those in a tab of the editor ([`TerminalTab::full`]).
     pub(super) tabs: Vec<TerminalTab>,
-    active: usize,
+    /// The one the panel shows.
+    active: u64,
+    /// The one used last, which commands are for when both the panel and the editor show one.
+    last: u64,
     next_id: u64,
-    /// Give the active terminal the keyboard in the next frame.
-    take_focus: bool,
+    /// Give this terminal the keyboard when it is drawn next.
+    take_focus: Option<u64>,
     /// Where the keyboard goes back to when the panel closes.
     previous_focus: Option<egui::Id>,
     /// A clicked file that is being looked for in the project.
     finding: Option<Finding>,
-    /// Where the panel was drawn in the last frame, if it was.
-    area: Option<egui::Rect>,
+    /// Where terminals were drawn in the last frame.
+    areas: Vec<(u64, egui::Rect)>,
 }
 
 /// An Explorer row that is being dragged.
@@ -48,6 +54,8 @@ pub(super) struct TerminalTab {
     pub(super) task: Option<String>,
     pub(super) term: Terminal,
     started: Instant,
+    /// In a tab of the editor (there is a [`Tab::Terminal`] with its id), not in the panel.
+    full: bool,
 }
 
 fn widget_id(tab: u64) -> egui::Id {
@@ -59,79 +67,118 @@ impl Terminals {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 
+    fn get_mut(&mut self, id: u64) -> Option<&mut TerminalTab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn in_panel(&self) -> impl Iterator<Item = &TerminalTab> {
+        self.tabs.iter().filter(|tab| !tab.full)
+    }
+
+    /// The terminal in the panel that its tabs have selected.
+    pub(super) fn active(&self) -> Option<&TerminalTab> {
+        self.in_panel().find(|tab| tab.id == self.active)
+    }
+
+    /// Whether a terminal, in the panel or a tab, has the keyboard.
     pub(super) fn focused(&self, ctx: &egui::Context) -> bool {
-        self.open
-            && self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| ctx.memory(|m| m.has_focus(widget_id(tab.id))))
+        let focus = ctx.memory(|m| m.focused());
+        focus.is_some() && (self.panel_focused(ctx) || self.tabs.iter().any(|tab| tab.full && focus == Some(widget_id(tab.id))))
+    }
+
+    fn panel_focused(&self, ctx: &egui::Context) -> bool {
+        self.open && self.active().is_some_and(|tab| ctx.memory(|m| m.has_focus(widget_id(tab.id))))
     }
 
     /// Add a tab, or put it in the place of `replace` (a task that runs again).
     pub(super) fn add(&mut self, name: String, task: Option<String>, term: Terminal, replace: Option<u64>) -> u64 {
         self.next_id += 1;
-        let tab = TerminalTab {
-            id: self.next_id,
+        let id = self.next_id;
+        let mut tab = TerminalTab {
+            id,
             name,
             task,
             term,
             started: Instant::now(),
+            full: false,
         };
-        match replace.and_then(|id| self.tabs.iter().position(|tab| tab.id == id)) {
-            Some(i) => self.tabs[i] = tab,
-            None => self.tabs.push(tab),
-        }
-        self.next_id
-    }
-
-    /// Show tab `id`, with the keyboard if `focus`.
-    pub(super) fn reveal(&mut self, ctx: &egui::Context, id: u64, focus: bool) {
-        if let Some(i) = self.tabs.iter().position(|tab| tab.id == id) {
-            self.active = i;
-            self.open = true;
-            if focus {
-                self.remember_focus(ctx);
-                self.take_focus = true;
+        match replace.and_then(|old| self.get_mut(old)) {
+            Some(old) => {
+                tab.full = old.full;
+                let old = std::mem::replace(old, tab).id;
+                if self.active == old {
+                    self.active = id;
+                }
+            }
+            None => {
+                self.tabs.push(tab);
+                if self.active().is_none() {
+                    self.active = id;
+                }
             }
         }
+        id
     }
 
-    fn remember_focus(&mut self, ctx: &egui::Context) {
-        if !self.focused(ctx) {
-            self.previous_focus = ctx.memory(|m| m.focused());
+    /// Show terminal `id` of the panel, with the keyboard if `focus`.
+    fn reveal(&mut self, ctx: &egui::Context, id: u64, focus: bool) {
+        self.active = id;
+        self.last = id;
+        self.open = true;
+        if focus {
+            if !self.panel_focused(ctx) {
+                self.previous_focus = ctx.memory(|m| m.focused());
+            }
+            self.take_focus = Some(id);
         }
     }
 
     fn hide(&mut self, ctx: &egui::Context) {
-        let focused = self.focused(ctx);
+        let focused = self.panel_focused(ctx);
         self.open = false;
         if focused && let Some(id) = self.previous_focus.take() {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     }
 
-    pub(super) fn close(&mut self, ctx: &egui::Context, id: u64) {
-        let Some(i) = self.tabs.iter().position(|tab| tab.id == id) else {
+    /// Before terminal `id` goes away from the panel: select the one next to it, or hide the
+    /// panel when it was the only one.
+    fn leave_panel(&mut self, ctx: &egui::Context, id: u64) {
+        let ids: Vec<u64> = self.in_panel().map(|tab| tab.id).collect();
+        let Some(i) = ids.iter().position(|&other| other == id) else {
             return;
         };
-        let focused = self.focused(ctx);
-        if self.tabs.len() == 1 {
+        if ids.len() == 1 {
             self.hide(ctx);
+        } else if self.active == id {
+            let focused = self.panel_focused(ctx);
+            self.active = *ids.get(i + 1).unwrap_or(&ids[i.saturating_sub(1)]);
+            if focused {
+                self.take_focus = Some(self.active);
+            }
         }
-        self.tabs.remove(i);
-        if i < self.active || self.active == self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
-        }
-        self.take_focus |= focused && !self.tabs.is_empty();
     }
 
-    pub(super) fn active(&self) -> Option<&TerminalTab> {
-        self.tabs.get(self.active)
+    fn close(&mut self, ctx: &egui::Context, id: u64) {
+        self.leave_panel(ctx, id);
+        self.tabs.retain(|tab| tab.id != id);
     }
 
-    /// Where dropped files go to the active terminal: nowhere once its program has ended.
-    pub(super) fn drop_area(&self) -> Option<egui::Rect> {
-        self.area.filter(|_| self.active().is_some_and(|tab| tab.term.running()))
+    /// Where dropped files go to a terminal: those drawn, unless their program has ended.
+    pub(super) fn drop_areas(&self) -> impl Iterator<Item = (u64, egui::Rect)> {
+        self.areas
+            .iter()
+            .copied()
+            .filter(|(id, _)| self.get(*id).is_some_and(|tab| tab.term.running()))
+    }
+
+    /// The terminal files are dropped on with the pointer at `at`; the one with the keyboard
+    /// if that isn't known.
+    pub(super) fn drop_target(&self, ctx: &egui::Context, at: Option<egui::Pos2>) -> Option<(u64, egui::Rect)> {
+        self.drop_areas().find(|(id, area)| match at {
+            Some(at) => area.contains(at),
+            None => ctx.memory(|m| m.has_focus(widget_id(*id))),
+        })
     }
 }
 
@@ -146,7 +193,7 @@ impl App {
         match Terminal::start(&self.ctx, launch) {
             Ok(term) => {
                 let id = self.terminals.add(shell_name(), None, term, None);
-                self.terminals.reveal(&self.ctx, id, true);
+                self.reveal_terminal(id, true);
                 Some(id)
             }
             Err(err) => {
@@ -156,16 +203,114 @@ impl App {
         }
     }
 
-    /// Paste the paths in the active terminal, and type on there.
-    pub(super) fn drop_in_terminal(&mut self, paths: &[PathBuf]) {
-        let Some(tab) = self.terminals.active() else { return };
-        let id = tab.id;
+    /// The terminal the editor's active tab is.
+    fn shown_terminal(&self) -> Option<u64> {
+        match self.tabs.get(self.active) {
+            Some(Tab::Terminal(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The terminal commands are for: the one used last of those shown.
+    pub(super) fn current_terminal(&self) -> Option<&TerminalTab> {
+        let panel = self.terminals.active();
+        let Some(shown) = self.shown_terminal().and_then(|id| self.terminals.get(id)) else {
+            return panel;
+        };
+        panel
+            .filter(|tab| self.terminals.open && tab.id == self.terminals.last)
+            .or(Some(shown))
+    }
+
+    /// Show terminal `id` where it is, with the keyboard if `focus`.
+    pub(super) fn reveal_terminal(&mut self, id: u64, focus: bool) {
+        match self.terminals.get(id) {
+            None => {}
+            Some(tab) if !tab.full => self.terminals.reveal(&self.ctx, id, focus),
+            Some(_) => {
+                let Some(i) = self.tabs.iter().position(|tab| matches!(tab, Tab::Terminal(t) if *t == id)) else {
+                    return;
+                };
+                self.unfocus_pending_opens();
+                self.activate_tab(i);
+                self.split_focused = false;
+                self.terminals.last = id;
+                if focus {
+                    self.terminals.take_focus = Some(id);
+                }
+            }
+        }
+    }
+
+    /// The terminal goes from the panel to a tab of the editor, or back.
+    pub(super) fn move_terminal(&mut self, id: u64) {
+        let Some(full) = self.terminals.get(id).map(|tab| tab.full) else {
+            return;
+        };
+        if !full {
+            self.terminals.leave_panel(&self.ctx, id);
+            self.tabs.push(Tab::Terminal(id));
+        }
+        if let Some(tab) = self.terminals.get_mut(id) {
+            tab.full = !full;
+        }
+        if full && let Some(i) = self.tabs.iter().position(|tab| matches!(tab, Tab::Terminal(t) if *t == id)) {
+            self.remove_tabs(&[i]);
+        }
+        self.reveal_terminal(id, true);
+    }
+
+    /// The keyboard goes to the active tab's terminal, if it is one.
+    pub(super) fn focus_shown_terminal(&mut self) {
+        if let Some(id) = self.shown_terminal() {
+            self.terminals.last = id;
+            self.terminals.take_focus = Some(id);
+        }
+    }
+
+    pub(super) fn move_current_terminal(&mut self) {
+        match self.current_terminal().map(|tab| tab.id) {
+            Some(id) => self.move_terminal(id),
+            None => self.message = "No terminal is open".into(),
+        }
+    }
+
+    /// End a terminal without asking.
+    pub(super) fn end_terminal(&mut self, id: u64) {
+        self.terminals.close(&self.ctx, id);
+        self.sync_terminal_tabs();
+    }
+
+    /// Remove the editor tabs of terminals that are gone, and return terminals to the panel
+    /// whose tabs are (another folder was opened).
+    fn sync_terminal_tabs(&mut self) {
+        // That question is about tabs by their position.
+        if !matches!(self.confirm, Some(Confirm::CloseTabs(_))) {
+            let gone: Vec<usize> = (0..self.tabs.len())
+                .filter(|&i| matches!(&self.tabs[i], Tab::Terminal(id) if self.terminals.get(*id).is_none()))
+                .collect();
+            if !gone.is_empty() {
+                self.remove_tabs(&gone);
+            }
+        }
+        for tab in self.terminals.tabs.iter_mut().filter(|tab| tab.full) {
+            if !self.tabs.iter().any(|t| matches!(t, Tab::Terminal(id) if *id == tab.id)) {
+                tab.full = false;
+                self.terminals.active = tab.id;
+                self.terminals.open = true;
+            }
+        }
+    }
+
+    /// Paste the paths in terminal `id`, and type on there.
+    pub(super) fn drop_in_terminal(&mut self, id: u64, paths: &[PathBuf]) {
+        let Some(tab) = self.terminals.get(id) else { return };
         for path in paths {
             // One paste each: opencode and Claude Code attach an image when that is all of it.
             let path = quote_path(&workspace::plain_path(path).to_string_lossy(), cfg!(windows));
             tab.term.paste(&format!("{path} "));
         }
-        self.terminals.reveal(&self.ctx, id, true);
+        self.reveal_terminal(id, true);
     }
 
     /// Explorer rows dragged to the terminal.
@@ -173,14 +318,14 @@ impl App {
         if !egui::DragAndDrop::has_payload_of_type::<FileDrag>(ctx) {
             return;
         }
-        let Some(area) = self.terminals.drop_area() else { return };
-        if !ctx.pointer_interact_pos().is_some_and(|at| area.contains(at)) {
+        let Some(at) = ctx.pointer_interact_pos() else { return };
+        let Some((id, area)) = self.terminals.drop_target(ctx, Some(at)) else {
             return;
-        }
+        };
         if !ctx.input(|i| i.pointer.any_released()) {
             drop_hint(ctx, area, "Drop to paste the path");
         } else if let Some(dragged) = egui::DragAndDrop::take_payload::<FileDrag>(ctx) {
-            self.drop_in_terminal(std::slice::from_ref(&dragged.0));
+            self.drop_in_terminal(id, std::slice::from_ref(&dragged.0));
         }
     }
 
@@ -192,12 +337,13 @@ impl App {
         }
     }
 
-    /// Hidden: show it (with a first shell) and type there. Shown: go to it, then hide it.
+    /// The panel. Hidden: show it (with a first shell) and type there. Shown: go to it, then
+    /// hide it.
     pub(super) fn toggle_terminal(&mut self) {
-        if self.terminals.focused(&self.ctx) {
+        if self.terminals.panel_focused(&self.ctx) {
             self.terminals.hide(&self.ctx);
         } else if let Some(id) = self.terminals.active().map(|tab| tab.id) {
-            self.terminals.reveal(&self.ctx, id, true);
+            self.reveal_terminal(id, true);
         } else {
             self.new_terminal();
         }
@@ -214,30 +360,31 @@ impl App {
     }
 
     pub(super) fn close_terminal(&mut self) {
-        if let Some(id) = self.terminals.active().map(|tab| tab.id) {
+        if let Some(id) = self.current_terminal().map(|tab| tab.id) {
             self.request_close_terminal(id);
         }
     }
 
     /// Close a terminal, but ask first while a command or its task runs in it.
-    fn request_close_terminal(&mut self, id: u64) {
+    pub(super) fn request_close_terminal(&mut self, id: u64) {
         match self.terminals.get(id).and_then(TerminalTab::busy) {
             Some(program) => {
                 // Keys go to the dialog, not to the program.
                 self.ctx.memory_mut(|m| m.surrender_focus(widget_id(id)));
                 self.confirm = Some(Confirm::CloseTerminal(id, program));
             }
-            None => self.terminals.close(&self.ctx, id),
+            None => self.end_terminal(id),
         }
     }
 
     pub(super) fn clear_terminal(&mut self) {
-        if let Some(tab) = self.terminals.active() {
+        if let Some(tab) = self.current_terminal() {
             tab.term.clear();
         }
     }
 
-    /// Run the selected text, or the caret's line, in the active shell.
+    /// Run the selected text, or the caret's line, in the panel's shell: one in a tab would
+    /// take the place of the file.
     pub(super) fn run_in_terminal(&mut self) {
         let Some(Tab::File(doc)) = self.tabs.get_mut(self.active) else {
             self.message = "Open a file to run a line of it in the terminal".into();
@@ -251,7 +398,7 @@ impl App {
         if text.trim().is_empty() {
             return;
         }
-        let usable = |tab: &&TerminalTab| tab.task.is_none() && tab.term.running();
+        let usable = |tab: &&TerminalTab| !tab.full && tab.task.is_none() && tab.term.running();
         let shell = self
             .terminals
             .active()
@@ -260,17 +407,17 @@ impl App {
             .map(|tab| tab.id);
         let Some(id) = shell.or_else(|| self.new_terminal()) else { return };
         // The editor keeps the keyboard, to send the next line.
-        self.terminals.take_focus = false;
-        self.terminals.reveal(&self.ctx, id, false);
-        if let Some(tab) = self.terminals.tabs.iter_mut().find(|tab| tab.id == id) {
+        self.terminals.take_focus = None;
+        self.reveal_terminal(id, false);
+        if let Some(tab) = self.terminals.get_mut(id) {
             tab.term.run_line(text);
         }
     }
 
-    /// Open a file printed in the active terminal: from the folder its shell is in, the one it
+    /// Open a file printed in terminal `id`: from the folder its shell is in, the one it
     /// started in or the project's, else whichever project file has that name or path end.
-    pub(super) fn open_terminal_file(&mut self, path: String, line: usize, col: usize) {
-        let Some(tab) = self.terminals.active() else { return };
+    pub(super) fn open_terminal_file(&mut self, id: u64, path: String, line: usize, col: usize) {
+        let Some(tab) = self.terminals.get(id) else { return };
         let now = tab.term.current_dir();
         let dirs = [now.as_deref(), Some(tab.term.cwd.as_path()), self.root.as_deref()];
         if let Some(file) = resolve_path(&path, dirs.into_iter().flatten()) {
@@ -328,14 +475,19 @@ impl App {
 
     pub(super) fn poll_terminals(&mut self) {
         self.poll_terminal_file();
+        self.sync_terminal_tabs();
         if self.terminals.tabs.is_empty() {
             return;
         }
         let dark = self.ctx.global_style().visuals.dark_mode;
         let colors = view::Colors::new(self.settings.themes.active(dark), dark);
         let mut finished = Vec::new();
-        for (i, tab) in self.terminals.tabs.iter_mut().enumerate() {
-            tab.term.set_visible(self.terminals.open && i == self.terminals.active);
+        let in_tab = self.shown_terminal();
+        let in_panel = self.terminals.active().map(|tab| tab.id).filter(|_| self.terminals.open);
+        // One that isn't shown after all must not take the keyboard later.
+        self.terminals.take_focus = self.terminals.take_focus.filter(|id| [in_tab, in_panel].contains(&Some(*id)));
+        for tab in &mut self.terminals.tabs {
+            tab.term.set_visible([in_tab, in_panel].contains(&Some(tab.id)));
             if tab.term.poll(&colors) {
                 if tab.task.is_none() && tab.started.elapsed() > SHORT_LIVED {
                     finished.push(tab.id);
@@ -350,55 +502,84 @@ impl App {
             }
         }
         for id in finished {
-            self.terminals.close(&self.ctx, id);
+            self.end_terminal(id);
         }
     }
 
     pub(super) fn terminal_panel(&mut self, ui: &mut egui::Ui) {
-        self.terminals.area = None;
-        if !self.terminals.open || self.terminals.tabs.is_empty() {
+        self.terminals.areas.clear();
+        let Some(id) = self.terminals.active().map(|tab| tab.id).filter(|_| self.terminals.open) else {
             return;
-        }
-        let dark = ui.visuals().dark_mode;
-        let colors = view::Colors::new(self.settings.themes.active(dark), dark);
+        };
         let max = (ui.available_height() - 80.0).max(90.0);
         let mut action = None;
-        let mut out = view::Output::default();
         let panel = egui::Panel::bottom("terminal")
             .resizable(true)
             .default_size(260.0)
             .size_range(90.0..=max)
             .show(ui, |ui| {
                 action = header(ui, &self.terminals);
-                let take_focus = std::mem::take(&mut self.terminals.take_focus);
-                let active = self.terminals.active.min(self.terminals.tabs.len() - 1);
-                let tab = &mut self.terminals.tabs[active];
-                out = view::show(ui, &mut tab.term, widget_id(tab.id), &colors, take_focus);
+                self.terminal_screen(ui, id);
             });
-        self.terminals.area = Some(panel.response.rect);
+        self.terminals.areas.push((id, panel.response.rect));
+        if let Some(action) = action {
+            self.terminal_action(action);
+        }
+    }
+
+    /// The editor area while its active tab is terminal `id`.
+    pub(super) fn terminal_tab(&mut self, ui: &mut egui::Ui, id: u64) {
+        let area = ui.available_rect_before_wrap();
+        let Some(tab) = self.terminals.get(id) else { return };
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action = controls(ui, tab);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(tab.title()).weak()).truncate());
+                });
+            });
+        });
+        self.terminal_screen(ui, id);
+        self.terminals.areas.push((id, area));
+        if let Some(action) = action {
+            self.terminal_action(action);
+        }
+    }
+
+    /// Terminal `id` in the rest of `ui`.
+    fn terminal_screen(&mut self, ui: &mut egui::Ui, id: u64) {
+        let dark = ui.visuals().dark_mode;
+        let colors = view::Colors::new(self.settings.themes.active(dark), dark);
+        let take_focus = self.terminals.take_focus.take_if(|wanted| *wanted == id).is_some();
+        let Some(tab) = self.terminals.get_mut(id) else { return };
+        let out = view::show(ui, &mut tab.term, widget_id(id), &colors, take_focus);
+        if out.focused {
+            self.terminals.last = id;
+        }
         match out.open {
             Some(Link::Url(url)) => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
-            Some(Link::File { path, line, col }) => {
-                self.open_terminal_file(path, line, col);
-            }
-            None => {}
-        }
-        let ctx = ui.ctx().clone();
-        match action {
-            Some(Action::Select(id)) => self.terminals.reveal(&ctx, id, true),
-            Some(Action::Close(id)) => self.request_close_terminal(id),
-            Some(Action::New) => {
-                self.new_terminal();
-            }
-            Some(Action::Hide) => self.terminals.hide(&ctx),
-            Some(Action::Rerun(label)) => self.run_task_by_label(label),
-            Some(Action::Stop(id)) => self.stop_terminal(id),
+            Some(Link::File { path, line, col }) => self.open_terminal_file(id, path, line, col),
             None => {}
         }
     }
 
+    fn terminal_action(&mut self, action: Action) {
+        match action {
+            Action::Select(id) => self.reveal_terminal(id, true),
+            Action::Close(id) => self.request_close_terminal(id),
+            Action::Move(id) => self.move_terminal(id),
+            Action::New => {
+                self.new_terminal();
+            }
+            Action::Hide => self.terminals.hide(&self.ctx),
+            Action::Rerun(label) => self.run_task_by_label(label),
+            Action::Stop(id) => self.stop_terminal(id),
+        }
+    }
+
     pub(super) fn stop_terminal(&mut self, id: u64) {
-        if let Some(tab) = self.terminals.tabs.iter_mut().find(|tab| tab.id == id) {
+        if let Some(tab) = self.terminals.get_mut(id) {
             tab.term.stop();
         }
     }
@@ -407,15 +588,47 @@ impl App {
 enum Action {
     Select(u64),
     Close(u64),
+    /// From the panel to a tab, or back.
+    Move(u64),
     New,
     Hide,
     Rerun(String),
     Stop(u64),
 }
 
+fn button(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
+    ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked()
+}
+
+/// The buttons for one terminal, from the right.
+fn controls(ui: &mut egui::Ui, tab: &TerminalTab) -> Option<Action> {
+    let mut action = None;
+    if button(ui, ic::TRASH, "Close this terminal and end its program") {
+        action = Some(Action::Close(tab.id));
+    }
+    let (icon, tip) = if tab.full {
+        (ic::ARROWS_IN, "Move back to the bottom panel")
+    } else {
+        (ic::ARROWS_OUT, "Move to a full-size tab")
+    };
+    if button(ui, icon, tip) {
+        action = Some(Action::Move(tab.id));
+    }
+    if let Some(task) = &tab.task {
+        if tab.term.running() {
+            if button(ui, ic::STOP, "Stop task") {
+                action = Some(Action::Stop(tab.id));
+            }
+        } else if button(ui, ic::ARROW_CLOCKWISE, "Run task again") {
+            action = Some(Action::Rerun(task.clone()));
+        }
+    }
+    action
+}
+
+/// The panel's tabs and buttons.
 fn header(ui: &mut egui::Ui, terminals: &Terminals) -> Option<Action> {
     let mut action = None;
-    let button = |ui: &mut egui::Ui, icon: &str, tip: &str| ui.add(egui::Button::new(icon).frame(false)).on_hover_text(tip).clicked();
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if button(ui, ic::X, "Hide the terminal panel") {
@@ -425,41 +638,34 @@ fn header(ui: &mut egui::Ui, terminals: &Terminals) -> Option<Action> {
                 action = Some(Action::New);
             }
             if let Some(tab) = terminals.active() {
-                if button(ui, ic::TRASH, "Close this terminal and end its program") {
-                    action = Some(Action::Close(tab.id));
-                }
-                if let Some(task) = &tab.task {
-                    if tab.term.running() {
-                        if button(ui, ic::STOP, "Stop task") {
-                            action = Some(Action::Stop(tab.id));
-                        }
-                    } else if button(ui, ic::ARROW_CLOCKWISE, "Run task again") {
-                        action = Some(Action::Rerun(task.clone()));
-                    }
-                }
+                action = controls(ui, tab).or(action.take());
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 egui::ScrollArea::horizontal().id_salt("terminal-tabs").show(ui, |ui| {
-                    for (i, tab) in terminals.tabs.iter().enumerate() {
-                        let (icon, color) = match (&tab.task, tab.term.exit_code()) {
-                            (None, _) => (ic::TERMINAL, None),
-                            (Some(_), None) => (ic::PLAY, None),
-                            (Some(_), Some(Some(0))) => (ic::CHECK, None),
-                            (Some(_), Some(_)) => (ic::X_CIRCLE, Some(ui.visuals().error_fg_color)),
-                        };
-                        let title = tab.title();
-                        let mut text = RichText::new(format!("{icon} {}", shorten(&title)));
+                    for tab in terminals.in_panel() {
+                        let active = tab.id == terminals.active;
+                        let mut text = RichText::new(tab.label());
                         // On the active tab's fill, red would be hard to read: the icon says it.
-                        if let Some(color) = color.filter(|_| i != terminals.active) {
-                            text = text.color(color);
+                        if tab.failed() && !active {
+                            text = text.color(ui.visuals().error_fg_color);
                         }
-                        let response = ui.selectable_label(i == terminals.active, text).on_hover_text(&title);
+                        let response = ui.selectable_label(active, text).on_hover_text(tab.title());
                         if response.clicked() {
                             action = Some(Action::Select(tab.id));
                         }
                         if response.middle_clicked() {
                             action = Some(Action::Close(tab.id));
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Move to a Tab").clicked() {
+                                action = Some(Action::Move(tab.id));
+                                ui.close();
+                            }
+                            if ui.button("Close").clicked() {
+                                action = Some(Action::Close(tab.id));
+                                ui.close();
+                            }
+                        });
                     }
                 });
             });
@@ -470,14 +676,30 @@ fn header(ui: &mut egui::Ui, terminals: &Terminals) -> Option<Action> {
 
 impl TerminalTab {
     /// What would end with this terminal: its task, or the command that runs in its shell.
-    fn busy(&self) -> Option<String> {
+    pub(super) fn busy(&self) -> Option<String> {
         match &self.task {
             Some(task) => self.term.running().then(|| format!("Task “{task}”")),
             None => self.term.command(),
         }
     }
 
-    fn title(&self) -> String {
+    /// A task that ended badly.
+    pub(super) fn failed(&self) -> bool {
+        self.task.is_some() && matches!(self.term.exit_code(), Some(code) if code != Some(0))
+    }
+
+    /// Its name in a tab.
+    pub(super) fn label(&self) -> String {
+        let icon = match (&self.task, self.term.exit_code()) {
+            (None, _) => ic::TERMINAL,
+            (Some(_), None) => ic::PLAY,
+            (Some(_), Some(Some(0))) => ic::CHECK,
+            (Some(_), Some(_)) => ic::X_CIRCLE,
+        };
+        format!("{icon} {}", shorten(&self.title()))
+    }
+
+    pub(super) fn title(&self) -> String {
         match &self.term.title {
             Some(title) if self.task.is_none() => title.trim().to_owned(),
             _ => self.name.clone(),
@@ -720,13 +942,13 @@ mod tests {
 
         // At the prompt: closes right away.
         let id = app.terminals.add("sh".into(), None, start(&ctx, &["-i"]), None);
-        app.terminals.reveal(&ctx, id, true);
+        app.reveal_terminal(id, true);
         frame(&mut app, vec![]);
         app.close_terminal();
         assert!(app.terminals.tabs.is_empty() && app.confirm.is_none());
 
         let id = app.terminals.add("sh".into(), None, start(&ctx, &["-i"]), None);
-        app.terminals.reveal(&ctx, id, true);
+        app.reveal_terminal(id, true);
         app.terminals.tabs[0].term.run_line("cat -v".into());
         wait(&mut app, "command", &|app| app.terminals.tabs[0].term.command().is_some());
         app.close_terminal();
@@ -749,13 +971,111 @@ mod tests {
         // A task asks until it has ended.
         let task = start(&ctx, &["-c", "read line"]);
         let id = app.terminals.add("build".into(), Some("build".into()), task, None);
-        app.terminals.reveal(&ctx, id, false);
+        app.reveal_terminal(id, false);
         app.close_terminal();
         assert!(matches!(app.confirm.take(), Some(Confirm::CloseTerminal(..))));
         app.terminals.tabs[0].term.write("\r");
         wait(&mut app, "end", &|app| !app.terminals.tabs[0].term.running());
         app.close_terminal();
         assert!(app.terminals.tabs.is_empty() && app.confirm.is_none());
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminals_move_to_a_tab_and_back() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let frame = |app: &mut App, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.poll_terminals();
+                app.terminal_panel(ui);
+                egui::CentralPanel::default().show(ui, |ui| app.central(ui));
+                app.dialogs(&ctx);
+            });
+            output.textures_delta.clear();
+        };
+        let wait = |app: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !done(app) {
+                assert!(Instant::now() < until, "{what}");
+                frame(app, vec![]);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let add = |app: &mut App| app.terminals.add("sh".into(), None, start(&ctx, &["-c", "cat; read line"]), None);
+        let is_tab = |tab: &Tab, id: u64| matches!(tab, Tab::Terminal(t) if *t == id);
+
+        let (first, second) = (add(&mut app), add(&mut app));
+        app.reveal_terminal(second, true);
+        frame(&mut app, vec![]);
+        app.move_current_terminal();
+        assert!(is_tab(&app.tabs[0], second) && app.terminals.open);
+        assert_eq!(app.terminals.active().unwrap().id, first);
+        // Typing goes on there, and it has the editor's room.
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.terminals.focused(&ctx) && !app.terminals.panel_focused(&ctx));
+        frame(&mut app, vec![Event::Text("typed".into())]);
+        wait(&mut app, "echo", &|app| {
+            app.terminals.get(second).unwrap().term.text().contains("typed")
+        });
+        assert!(!app.terminals.get(first).unwrap().term.text().contains("typed"));
+        let at = |app: &App, y: f32| app.terminals.drop_target(&ctx, Some(egui::pos2(800.0, y))).map(|(id, _)| id);
+        assert_eq!((at(&app, 150.0), at(&app, 590.0)), (Some(second), Some(first)));
+
+        // Commands are for the one used last.
+        assert_eq!(app.current_terminal().unwrap().id, second);
+        app.reveal_terminal(first, true);
+        frame(&mut app, vec![]);
+        assert_eq!(app.current_terminal().unwrap().id, first);
+
+        // The last one to leave the panel hides it.
+        app.move_current_terminal();
+        assert!(!app.terminals.open && app.terminals.active().is_none() && app.active == 1);
+        frame(&mut app, vec![]);
+
+        // Back, with its program.
+        app.reveal_terminal(second, true);
+        app.move_current_terminal();
+        assert!(app.terminals.open && app.tabs.len() == 1 && is_tab(&app.tabs[0], first));
+        let back = &app.terminals.active().unwrap().term;
+        assert!(back.running() && back.text().contains("typed"));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.terminals.panel_focused(&ctx));
+
+        // Closing the tab ends its terminal, but asks first while something runs.
+        app.terminals.get_mut(first).unwrap().task = Some("build".into());
+        app.close_tab(0, false);
+        assert!(matches!(app.confirm.take(), Some(Confirm::CloseTerminal(id, _)) if id == first));
+        app.new_untitled();
+        app.close_tabs(vec![0, 1], false);
+        assert!(matches!(app.confirm, Some(Confirm::CloseTabs(_))) && app.tabs.len() == 2);
+        // That question counts on the tabs' positions, also when a program ends meanwhile.
+        app.end_terminal(first);
+        frame(&mut app, vec![]);
+        assert_eq!(app.tabs.len(), 2);
+        app.confirm = None;
+        frame(&mut app, vec![]);
+        assert!(app.tabs.len() == 1 && matches!(app.tabs[0], Tab::File(_)));
+
+        // Another folder's tabs take the place of these: the terminal stays.
+        app.move_terminal(second);
+        app.tabs.clear();
+        app.active = 0;
+        frame(&mut app, vec![]);
+        assert!(app.terminals.open && app.terminals.active().is_some_and(|tab| tab.id == second));
+        app.move_terminal(second);
+        app.close_tabs(vec![0], true);
+        assert!(app.tabs.is_empty() && app.terminals.tabs.is_empty());
         drop(app);
         worker.join().unwrap();
     }
@@ -773,7 +1093,7 @@ mod tests {
         let script = "stty -echo -icanon; printf '\\033[?2004hready'; exec cat";
         let term = start(&ctx, &["-c", script]);
         let id = app.terminals.add("test".into(), None, term, None);
-        app.terminals.reveal(&ctx, id, false);
+        app.reveal_terminal(id, false);
 
         let frame = |app: &mut App, dropped: &[&Path], at: Option<egui::Pos2>, events: Vec<egui::Event>| {
             let input = egui::RawInput {
@@ -804,7 +1124,7 @@ mod tests {
         wait(&mut app, &mut |app| frame(app, &[], None, vec![]), &|app| {
             text(app).contains("ready")
         });
-        let area = app.terminals.drop_area().unwrap();
+        let area = app.terminals.drop_areas().next().unwrap().1;
         let (inside, outside) = (Some(area.center()), Some(egui::pos2(400.0, 20.0)));
 
         frame(&mut app, &[&file, &dir], inside, vec![]);
@@ -839,7 +1159,7 @@ mod tests {
         assert!(!app.open_jobs.is_empty());
         // Once the program ended, files dropped there open as well.
         app.stop_terminal(id);
-        assert!(app.terminals.drop_area().is_none());
+        assert!(app.terminals.drop_areas().next().is_none());
         drop(app);
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();

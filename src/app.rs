@@ -335,6 +335,8 @@ enum Tab {
     Graph,
     Stash(Box<stash::StashView>),
     Settings,
+    /// A terminal (its id in `App::terminals`) moved here from the bottom panel.
+    Terminal(u64),
 }
 
 type PendingDiff = Receiver<Result<(Tab, bool), String>>;
@@ -2004,10 +2006,39 @@ impl App {
         if idx.is_empty() {
             return;
         }
-        if !force && idx.iter().any(|&i| matches!(&self.tabs[i], Tab::File(d) if d.dirty())) {
+        // A terminal by itself has its own question.
+        if !force
+            && let [i] = idx[..]
+            && let Tab::Terminal(id) = self.tabs[i]
+        {
+            self.request_close_terminal(id);
+            return;
+        }
+        let asks = |tab: &Tab| match tab {
+            Tab::File(doc) => doc.dirty(),
+            Tab::Terminal(id) => self.terminals.get(*id).is_some_and(|tab| tab.busy().is_some()),
+            _ => false,
+        };
+        if !force && idx.iter().any(|&i| asks(&self.tabs[i])) {
             self.confirm = Some(Confirm::CloseTabs(idx));
             return;
         }
+        let terminals: Vec<u64> = idx
+            .iter()
+            .filter_map(|&i| match self.tabs[i] {
+                Tab::Terminal(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        self.remove_tabs(&idx);
+        for id in terminals {
+            self.end_terminal(id);
+        }
+    }
+
+    /// Remove the tabs at `idx` (ascending) and show a neighbor of the active one if it was
+    /// among them.
+    fn remove_tabs(&mut self, idx: &[usize]) {
         if let Some(si) = self.split {
             self.split = (!idx.contains(&si)).then(|| si - idx.iter().filter(|&&i| i < si).count());
         }
@@ -2026,6 +2057,7 @@ impl App {
         };
         if active_closed {
             self.record_tab_recent(self.active);
+            self.focus_shown_terminal();
         }
     }
 
@@ -3377,6 +3409,7 @@ impl App {
                         Tab::Graph => format!("{} {}", ic::TREE_STRUCTURE, self.vcs.unwrap_or(Vcs::Git).history_title()),
                         Tab::Stash(view) => format!("{} {} diff", ic::GIT_DIFF, view.entry.selector),
                         Tab::Settings => format!("{} Settings", ic::GEAR),
+                        Tab::Terminal(id) => self.terminals.get(*id).map(|tab| tab.label()).unwrap_or_default(),
                     };
                     let soft = self.soft_tab.as_deref().is_some_and(|p| file_open::tab_is_file(tab, p));
                     let title = if soft {
@@ -3411,11 +3444,15 @@ impl App {
                         Tab::FileHistory(history) => Some(history.path.clone()),
                         Tab::Hex(v) => Some(v.path.clone()),
                         Tab::Image(v) => Some(v.path.clone()),
-                        Tab::Graph | Tab::Stash(_) | Tab::Settings => None,
+                        Tab::Graph | Tab::Stash(_) | Tab::Settings | Tab::Terminal(_) => None,
                     };
                     let r = match &file_path {
                         Some(p) => r.on_hover_text(p.display().to_string()),
                         None => r,
+                    };
+                    let r = match tab {
+                        Tab::Terminal(id) => r.on_hover_text(self.terminals.get(*id).map(|tab| tab.title()).unwrap_or_default()),
+                        _ => r,
                     };
                     let n = self.tabs.len();
                     r.context_menu(|ui| {
@@ -3429,6 +3466,10 @@ impl App {
                         item(ui, "Close Others", n > 1, TabMenu::CloseOthers(i));
                         item(ui, "Close to the Right", i + 1 < n, TabMenu::CloseRight(i));
                         item(ui, "Close All", true, TabMenu::CloseAll);
+                        if let Tab::Terminal(id) = tab {
+                            ui.separator();
+                            item(ui, "Move to the Bottom Panel", true, TabMenu::MoveTerminal(*id));
+                        }
                         if let Some(p) = &file_path {
                             ui.separator();
                             if matches!(tab, Tab::File(_)) {
@@ -3473,6 +3514,7 @@ impl App {
             self.activate_tab(i);
             // A tab picked in the strip is the main editor's: files opened next go there too.
             self.split_focused = false;
+            self.focus_shown_terminal();
         }
         if let Some(i) = close {
             self.close_tab(i, false);
@@ -3485,6 +3527,7 @@ impl App {
             Some(TabMenu::Copy(text)) => ui.ctx().copy_text(text),
             Some(TabMenu::Format(i)) => self.format_document(i),
             Some(TabMenu::Split(i)) => self.show_in_split(i),
+            Some(TabMenu::MoveTerminal(id)) => self.move_terminal(id),
             Some(TabMenu::History(path)) => self.open_file_history(&path, None),
             Some(TabMenu::SelectForCompare(path)) => self.select_for_compare(path),
             Some(TabMenu::Compare(path)) => self.compare_with_selected(path),
@@ -3723,6 +3766,10 @@ impl App {
                     }
                 }
                 Tab::Settings => self.settings_tab(ui),
+                Tab::Terminal(id) => {
+                    let id = *id;
+                    self.terminal_tab(ui, id);
+                }
                 Tab::FileHistory(v) => v.show(ui, self.settings.diff_ignore_eol),
                 Tab::Stash(view) => {
                     let cx = commit_view::ViewCx {
@@ -4140,13 +4187,35 @@ impl App {
                             _ => None,
                         })
                         .collect();
-                    match dirty.as_slice() {
-                        [one] => format!("{one} has unsaved changes. Close it and discard them?"),
-                        many => format!(
+                    let running: Vec<String> = idx
+                        .iter()
+                        .filter_map(|&i| match self.tabs.get(i) {
+                            Some(Tab::Terminal(id)) => self.terminals.get(*id)?.busy(),
+                            _ => None,
+                        })
+                        .collect();
+                    let files = match dirty.as_slice() {
+                        [] => None,
+                        [one] => Some(format!("{one} has unsaved changes. Close it and discard them?")),
+                        many => Some(format!(
                             "{} files have unsaved changes ({}). Close them and discard the changes?",
                             many.len(),
                             many.join(", ")
-                        ),
+                        )),
+                    };
+                    let programs = match running.as_slice() {
+                        [] => None,
+                        [one] => Some(format!("{one} is still running in a terminal. Close it and end the program?")),
+                        many => Some(format!(
+                            "{} programs are still running in terminals ({}). Close them and end the programs?",
+                            many.len(),
+                            many.join(", ")
+                        )),
+                    };
+                    match [files, programs].into_iter().flatten().collect::<Vec<_>>() {
+                        // What was running has ended meanwhile.
+                        none if none.is_empty() => "Close these tabs?".into(),
+                        some => some.join("\n"),
                     }
                 }
                 Confirm::ReopenEncoding(_, encoding, name) => {
@@ -4206,6 +4275,7 @@ impl App {
                 Confirm::Quit => "Quit without saving",
                 Confirm::DropStash(_) => "Drop",
                 Confirm::CloseTerminal(..) => "Close terminal",
+                Confirm::CloseTabs(idx) if !idx.iter().any(|&i| matches!(self.tabs.get(i), Some(Tab::File(d)) if d.dirty())) => "Close",
                 Confirm::CloseTabs(_)
                 | Confirm::ReopenEncoding(..)
                 | Confirm::SwitchWorkspace(_)
@@ -4229,7 +4299,7 @@ impl App {
                 let c = self.confirm.take().unwrap();
                 if !yes && let Confirm::CloseTerminal(id, _) = c {
                     // Back to the program.
-                    self.terminals.reveal(ctx, id, true);
+                    self.reveal_terminal(id, true);
                 } else if yes {
                     match c {
                         Confirm::CloseTabs(idx) => self.close_tabs(idx, true),
@@ -4250,7 +4320,7 @@ impl App {
                         }
                         Confirm::StageFolder(path, _, stage) => self.stage_change(Some(path), stage),
                         Confirm::DropStash(entry) => self.run_stash_action(*entry, vcs::StashAction::Drop),
-                        Confirm::CloseTerminal(id, _) => self.terminals.close(ctx, id),
+                        Confirm::CloseTerminal(id, _) => self.end_terminal(id),
                         Confirm::Quit => {
                             self.quit_confirmed = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -4987,6 +5057,8 @@ enum TabMenu {
     Copy(String),
     Format(usize),
     Split(usize),
+    /// Back to the bottom panel.
+    MoveTerminal(u64),
     History(PathBuf),
     SelectForCompare(PathBuf),
     Compare(PathBuf),
