@@ -33,6 +33,9 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Tab size**: click "Tab size: N" in the status bar (or the command palette) to set how wide tabs are drawn and how many spaces files without an indentation style of their own indent with
 - **Files changed outside edittr**: nothing is reloaded behind your back. A bar offers **Reload**, **Compare** (the disk version against the editor text) or **Keep mine**
 - **New file / New folder** (`Ctrl/Cmd+N`, the buttons in the Explorer header, or right-click a folder): type a name, subfolders included (`notes/todo.md`); the file is created and opened, and an existing file is never overwritten. With no folder open, New file asks where to save
+- **Open file** (`Ctrl/Cmd+O`) opens a file from the system picker without switching folders. You can also choose **Open File** on the start page.
+- **Save all** (`Ctrl/Cmd+Alt+S`) saves modified documents and asks where to save untitled files. Closing tabs, switching folders and quitting offer Save, Discard and Cancel. In a split, Save and Save As follow the focused pane.
+- **Crash recovery** keeps local snapshots of unsaved text in the edittr configuration folder. Snapshots are scheduled after a second of inactivity or every five seconds during continuous typing. After an interruption, choose **Restore** to open unsaved copies or **Discard** to remove the snapshots. The most recent edits may not have reached disk.
 - **Start page**: edittr opens on a start page with your recent folders; the ✕ in the Explorer header (or **Close folder**) goes back to it
 - **Session restore**: reopens each folder's tabs, cursor positions and layout
 - **Multiple windows**: **New window** (`Ctrl/Cmd+Shift+N`, the start page, or right-click the folder icon in the activity bar) opens another edittr window, so several projects can be open at once; **Open folder in new window…** and right-clicking a recent folder open a project directly in a new window
@@ -65,6 +68,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 ### Search
 
 - **Search in files** (`Ctrl/Cmd+Shift+F`, which searches the selected text right away): press **Enter** to search the whole folder in the background, open files first, with match case / whole word / regex toggles; results are grouped by file and clicking one opens the file with the match selected. The matches are also highlighted in the open file (blue, apart from the file's own Find matches in amber). Respects `.gitignore` and skips binary files and files over 4 MB
+- **Search limits** are shown in the summary, including skipped files and incomplete folder listings. A `+` beside a file count means some matches are hidden. Search shows up to 1,000 matches per file and 20,000 overall. Replace counts eligible matches beyond those display limits.
 - **Find in file** (`Ctrl/Cmd+F`) starts with the selected text
 - **Include / exclude filters**: comma-separated globs such as `*.c,*.h` or `build/**,*.min.js`, saved per folder
 - **Replace in files**, previewed before anything is written
@@ -189,6 +193,7 @@ On Linux you need the usual windowing dev packages (see `.github/workflows/build
 | `Ctrl/Cmd+,` | Settings |
 | `Ctrl/Cmd+Shift+N` | New window |
 | `Ctrl/Cmd+N` | New file |
+| `Ctrl/Cmd+O` | Open file |
 | `Ctrl/Cmd+P` | Go to file (`name:line`, `name:line-line`) |
 | `Ctrl+G` | Go to line (`line` or `line:column`) |
 | `Ctrl/Cmd+Shift+O` | Go to symbol in file |
@@ -217,7 +222,8 @@ On Linux you need the usual windowing dev packages (see `.github/workflows/build
 | ``Ctrl+Shift+` `` | New terminal |
 | `Ctrl/Cmd+Shift+B` | Run build task |
 | `Shift+Alt+F` | Format document |
-| `Ctrl/Cmd+S` | Save |
+| `Ctrl/Cmd+S` | Save focused file |
+| `Ctrl/Cmd+Alt+S` | Save all |
 | `Ctrl/Cmd+W` | Close tab |
 | `Ctrl/Cmd+Enter` | Commit (in the commit box) |
 | `Ctrl/Cmd + / -` | Zoom |

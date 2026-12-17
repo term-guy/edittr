@@ -8,6 +8,7 @@ pub(crate) enum Command {
     Palette,
     /// Show / hide one kind of sticky scroll line.
     ToggleStickyKind(crate::editor::sticky::Kind),
+    OpenFile,
     OpenFolder,
     CloseFolder,
     QuickOpen,
@@ -64,6 +65,7 @@ pub(crate) enum Command {
     StashEntry(crate::vcs::StashAction),
     ViewStash,
     Save,
+    SaveAll,
     ReopenWithEncoding(Encoding),
     SaveWithEncoding(Encoding),
     ChangeLineEndings(bool),
@@ -481,6 +483,7 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(NewFolder, "New folder…", &[]),
     Entry::new(Delete, "Delete file", &[]),
     Entry::new(RenameFile, "Rename file…", &[]),
+    Entry::new(OpenFile, "Open file…", &[KeyboardShortcut::new(CMD, Key::O)]),
     Entry::new(OpenFolder, "Open folder", &[]),
     Entry::new(OpenFolderInNewWindow, "Open folder in new window…", &[]),
     Entry::new(NewWindow, "New window", &[KeyboardShortcut::new(CMD_SHIFT, Key::N)]),
@@ -634,6 +637,7 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(ViewStash, "Git: View stash diff…", &[]),
     Entry::new(SaveAs, "Save as…", &[KeyboardShortcut::new(CMD_SHIFT, Key::S)]),
     Entry::new(Save, "Save", &[KeyboardShortcut::new(CMD, Key::S)]),
+    Entry::new(SaveAll, "Save all", &[KeyboardShortcut::new(CMD.plus(Modifiers::ALT), Key::S)]),
     Entry::new(ReopenWithEncoding(Encoding::Utf8), "Reopen with encoding: UTF-8", &[]),
     Entry::new(ReopenWithEncoding(Encoding::Utf8Bom), "Reopen with encoding: UTF-8 with BOM", &[]),
     Entry::new(ReopenWithEncoding(Encoding::Utf16Le), "Reopen with encoding: UTF-16 LE", &[]),
@@ -837,6 +841,7 @@ mod tests {
         assert!(first(CMD, Key::H) == Some(Replace));
         assert!(first(CMD_SHIFT, Key::P) == Some(Palette));
         assert!(first(CMD, Key::P) == Some(QuickOpen));
+        assert!(first(CMD, Key::O) == Some(OpenFile));
         assert!(first(CMD_SHIFT, Key::O) == Some(DocumentSymbols));
         assert!(first(Modifiers::SHIFT, Key::F12) == Some(FindReferences));
         assert!(first(Modifiers::SHIFT.plus(Modifiers::ALT), Key::H) == Some(ShowCallHierarchy));

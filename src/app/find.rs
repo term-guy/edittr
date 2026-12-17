@@ -42,6 +42,19 @@ pub(super) struct Find {
 
 impl App {
     pub(super) fn show_find(&mut self, replacing: bool) {
+        // The split editor has its own find bar, for its own view of the file.
+        if let Some(si) = self.split.filter(|_| self.split_focused) {
+            let same = si == self.active;
+            let Some(Tab::File(doc)) = self.tabs.get_mut(si) else { return };
+            if same {
+                doc.swap_view();
+            }
+            self.split_find.open_for(doc, replacing);
+            if same {
+                doc.swap_view();
+            }
+            return;
+        }
         // A comparison finds in its focused pane (or the inline patch); the working copy of an
         // editable one is the file's own document (below).
         if let Some(Tab::Diff(d)) = self.tabs.get_mut(self.active) {
@@ -64,19 +77,6 @@ impl App {
             Some(Tab::Hex(view)) => return view.open_find(),
             _ => {}
         }
-        // The split editor has its own find bar, for its own view of the file.
-        if let Some(si) = self.split.filter(|_| self.split_focused) {
-            let same = si == self.active;
-            let Some(Tab::File(doc)) = self.tabs.get_mut(si) else { return };
-            if same {
-                doc.swap_view();
-            }
-            self.split_find.open_for(doc, replacing);
-            if same {
-                doc.swap_view();
-            }
-            return;
-        }
         let doc_tab = if self.is_live_diff(self.active) {
             self.live_diff_doc(self.active)
         } else {
@@ -89,24 +89,34 @@ impl App {
     }
 
     pub(super) fn poll_find_edit(&mut self) {
-        let Some((target, result)) = receive(&mut self.find.edit_rx) else {
-            return;
-        };
-        let Ok(Some(edit)) = result else { return };
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            let Tab::File(doc) = tab else { continue };
-            if doc.id != target.id {
+        for (find, shown) in [(&mut self.find, Some(self.active)), (&mut self.split_find, self.split)] {
+            let Some((target, result)) = receive(&mut find.edit_rx) else {
                 continue;
-            }
+            };
+            let edit = match result {
+                Ok(Some(edit)) => edit,
+                Ok(None) => continue,
+                Err(error) => {
+                    self.message = error;
+                    continue;
+                }
+            };
+            let Some((index, Tab::File(doc))) = self
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, tab)| matches!(tab, Tab::File(d) if d.id == target.id))
+            else {
+                continue;
+            };
             if doc.version != target.version {
                 self.message = "Document changed while replacing. Run replace again.".into();
-                break;
+                continue;
             }
-            if self.active == i && self.find.open && self.find.opts == target.opts {
-                self.find.reveal_from = edit.next.map(|pos| (doc.id, pos));
+            if shown == Some(index) && find.open && find.opts == target.opts {
+                find.reveal_from = edit.next.map(|pos| (doc.id, pos));
             }
             apply_text(doc, edit.text, edit.char_len);
-            break;
         }
     }
 
@@ -425,5 +435,62 @@ pub(super) fn apply_text(doc: &mut Doc, text: String, char_len: usize) {
         doc.goto = doc.goto.map(|(a, b)| (a.min(char_len), b.min(char_len)));
         doc.version += 1;
         doc.edited_at = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::Command;
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[test]
+    fn split_replacement_completes_after_focus_moves_and_rejects_stale_edits() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = crate::settings::SettingsWriter::start();
+        let startup = crate::session::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        app.new_untitled();
+        let text = format!("needle{}", " ".repeat(2 * 1024 * 1024));
+        app.add_file_tab(Path::new("split.txt"), text, false, Default::default());
+        app.show_in_split(1);
+        app.split_focused = true;
+        app.run_command(Command::Replace);
+        assert!(app.split_find.open && !app.find.open);
+        for stale in [false, true] {
+            let Tab::File(doc) = &mut app.tabs[1] else { panic!() };
+            app.split_find.opts.query = if stale { "done" } else { "needle" }.into();
+            app.split_find.replacement = "done!".into();
+            app.split_find.start_edit(doc, &ctx, Some(0));
+            assert!(app.split_find.edit_rx.is_some());
+            if stale {
+                doc.version += 1;
+                doc.text.push('x');
+            }
+            app.split_focused = false;
+            let until = Instant::now() + Duration::from_secs(5);
+            while app.split_find.edit_rx.is_some() {
+                app.poll_find_edit();
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let Tab::File(doc) = &app.tabs[1] else { panic!() };
+            assert!(doc.text.starts_with("done! "));
+            assert_eq!(app.split_find.reveal_from, Some((doc.id, 5)));
+            if stale {
+                assert!(doc.text.ends_with('x'));
+                assert!(app.message.contains("changed while replacing"));
+            }
+        }
+        assert!(matches!(&app.tabs[0], Tab::File(doc) if doc.text.is_empty()));
+        drop(app);
+        worker.join().unwrap();
     }
 }

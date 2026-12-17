@@ -110,7 +110,10 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         // The system dialog already asked before replacing an existing file.
-        let Some(path) = dialog.save_file() else { return };
+        let Some(path) = dialog.save_file() else {
+            self.cancel_save_batch();
+            return;
+        };
         let path = workspace::plain_path(&path);
         if self
             .tabs
@@ -119,6 +122,7 @@ impl App {
             .any(|(i, t)| i != index && matches!(t, Tab::File(d) if d.path == path))
         {
             self.message = format!("{} is open in another tab: close it first", path.display());
+            self.cancel_save_batch();
             return;
         }
         self.retarget(index, path.clone());

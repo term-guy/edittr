@@ -1,5 +1,5 @@
 //! Asynchronous formatting and saving, coordinated against the live buffer version.
-use super::{App, Doc, Encoding, Tab, Vcs, background, receive};
+use super::{App, Confirm, Doc, Encoding, Tab, Vcs, background, receive};
 use crate::{editor::buffer::Sel, editorconfig, formatter, watch::Changes};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -11,6 +11,15 @@ use std::time::Instant;
 pub(super) struct DocumentSave {
     config: editorconfig::Cache,
     jobs: HashMap<PathBuf, Job>,
+    batch: Option<SaveBatch>,
+}
+
+struct SaveBatch {
+    ids: Vec<u64>,
+    next: usize,
+    active: Option<u64>,
+    completion: Option<Confirm>,
+    tabs: Vec<(u8, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,14 +69,134 @@ struct Prepared {
     crlf: bool,
 }
 
+fn tab_identity(tab: &Tab) -> (u8, u64) {
+    match tab {
+        Tab::File(d) => (0, d.id),
+        Tab::Terminal(id) => (1, *id),
+        Tab::Large(v) => (2, (&**v as *const _) as usize as u64),
+        Tab::Diff(v) => (3, (&**v as *const _) as usize as u64),
+        Tab::FileHistory(v) => (4, (&**v as *const _) as usize as u64),
+        Tab::Hex(v) => (5, (&**v as *const _) as usize as u64),
+        Tab::Image(v) => (6, (&**v as *const _) as usize as u64),
+        Tab::Stash(v) => (7, (&**v as *const _) as usize as u64),
+        Tab::Graph => (8, 0),
+        Tab::Settings => (9, 0),
+    }
+}
+
 impl App {
+    pub(super) fn save_batch_pending(&self) -> bool {
+        self.document_save.batch.is_some()
+    }
+
+    pub(super) fn save_all(&mut self, completion: Option<Confirm>) {
+        if self.document_save.batch.is_some() {
+            return;
+        }
+        let ids = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, tab)| match tab {
+                Tab::File(doc)
+                    if doc.dirty()
+                        && completion.as_ref().is_none_or(|c| match c {
+                            Confirm::CloseTabs(indices) => indices.contains(&index),
+                            _ => true,
+                        }) =>
+                {
+                    Some(doc.id)
+                }
+                _ => None,
+            })
+            .collect();
+        let tabs = self.tabs.iter().map(tab_identity).collect();
+        self.document_save.batch = Some(SaveBatch {
+            ids,
+            next: 0,
+            active: None,
+            completion,
+            tabs,
+        });
+        self.advance_save_batch();
+    }
+
+    pub(super) fn cancel_save_batch(&mut self) {
+        if let Some(batch) = self.document_save.batch.take() {
+            self.confirm = batch.completion;
+        }
+    }
+
+    fn advance_save_batch(&mut self) {
+        let Some(mut batch) = self.document_save.batch.take() else { return };
+        if matches!(batch.completion, Some(Confirm::CloseTabs(_))) && self.tabs.iter().map(tab_identity).ne(batch.tabs.iter().copied()) {
+            self.message = "Tabs changed while saving. Close them again to continue.".into();
+            return;
+        }
+        if let Some(id) = batch.active {
+            let Some(doc) = self.tabs.iter().find_map(|tab| match tab {
+                Tab::File(doc) if doc.id == id => Some(doc),
+                _ => None,
+            }) else {
+                self.confirm = batch.completion;
+                return;
+            };
+            if self.save_as_request == Some(id) || self.document_save.jobs.contains_key(&doc.path) {
+                self.document_save.batch = Some(batch);
+                return;
+            }
+            if doc.dirty() {
+                self.confirm = batch.completion;
+                return;
+            }
+            batch.active = None;
+        }
+        if let Some(&id) = batch.ids.get(batch.next) {
+            batch.next += 1;
+            batch.active = Some(id);
+            self.document_save.batch = Some(batch);
+            if let Some(index) = self.tabs.iter().position(|tab| matches!(tab, Tab::File(doc) if doc.id == id)) {
+                self.save_doc(index);
+            } else {
+                self.cancel_save_batch();
+            }
+            return;
+        }
+        // Even a previously clean document can change while another is being written.
+        let dirty = self.tabs.iter().enumerate().any(|(i, tab)| {
+            let Tab::File(doc) = tab else { return false };
+            doc.dirty()
+                && match &batch.completion {
+                    Some(Confirm::CloseTabs(indices)) => indices.contains(&i),
+                    Some(_) => true,
+                    None => batch.ids.contains(&doc.id),
+                }
+        });
+        if dirty {
+            self.message = "A file changed while saving. Save again to continue.".into();
+            self.confirm = batch.completion;
+            return;
+        }
+        if let Some(completion) = batch.completion {
+            match completion {
+                Confirm::CloseTabs(indices) => self.close_tabs(indices, true),
+                Confirm::SwitchWorkspace(root) => self.switch_workspace_confirmed(root),
+                Confirm::CloseFolder => self.close_folder(true),
+                Confirm::Quit => {
+                    self.quit_confirmed = true;
+                    self.ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn document_action_pending(&self, matches: impl Fn(&Path) -> bool) -> bool {
         self.document_save.jobs.keys().any(|path| matches(path))
     }
 
     pub(super) fn save_active(&mut self) {
-        // In an editable diff, save the file being edited there.
-        let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+        let index = self.focused_document_index();
         self.save_doc(index);
     }
 
@@ -162,6 +291,7 @@ impl App {
 
     pub(super) fn poll_document_saves(&mut self) {
         if self.document_save.jobs.is_empty() {
+            self.advance_save_batch();
             return;
         }
         // Each path has at most one worker writing it, even if its tab is closed and reopened.
@@ -180,6 +310,7 @@ impl App {
         for (path, request) in queued {
             self.start_document_action(path, request);
         }
+        self.advance_save_batch();
     }
 
     fn poll_document_job(&mut self, path: &Path, job: &mut Job) -> bool {
@@ -561,6 +692,122 @@ mod tests {
             Tab::File(doc) => doc,
             _ => panic!("expected an editable tab"),
         }
+    }
+
+    #[test]
+    fn opening_a_file_and_saving_the_focused_split_preserves_the_main_tab() {
+        let (mut app, _, dir, worker) = fixture();
+        let path = dir.join("right.txt");
+        fs::write(&path, "before").unwrap();
+        app.run_command(Command::OpenFile);
+        let kind = app.open_request.take().unwrap();
+        assert!(matches!(kind, crate::app::OpenKind::File));
+        app.new_untitled();
+        app.open_picked_path(kind, path.clone());
+        wait(|| {
+            app.poll_open_files();
+            app.open_jobs.is_empty()
+        });
+        assert!(app.root.is_none());
+        app.active = 0;
+        app.show_in_split(1);
+        app.split_focused = true;
+        let Tab::File(right) = &mut app.tabs[1] else { panic!() };
+        right.text = "after".into();
+        right.version += 1;
+        let id = right.id;
+        app.run_command(Command::SaveAs);
+        assert_eq!(app.save_as_request.take(), Some(id));
+        app.run_command(Command::Save);
+        finish_save(&mut app);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+        assert!(app.save_as_request.is_none());
+        assert!(doc(&mut app).untitled);
+        drop(app);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_edits_in_a_clean_tab_and_cancelled_save_as_prevent_close() {
+        let (mut app, _, dir, worker) = fixture();
+        app.new_untitled();
+        doc(&mut app).text = "first".into();
+        doc(&mut app).version += 1;
+        app.save_all(Some(Confirm::Quit));
+        assert!(app.save_as_request.take().is_some());
+        app.cancel_save_batch();
+        assert!(matches!(app.confirm.take(), Some(Confirm::Quit)));
+        assert!(!app.quit_confirmed);
+        app.retarget(0, dir.join("one.txt"));
+        app.new_untitled();
+        app.save_all(Some(Confirm::CloseTabs(vec![0, 1])));
+        let Tab::File(second) = &mut app.tabs[1] else { panic!() };
+        second.text = "late edit".into();
+        second.version += 1;
+        wait(|| {
+            app.poll_document_saves();
+            !app.save_batch_pending()
+        });
+        assert_eq!(app.tabs.len(), 2);
+        assert!(matches!(app.confirm, Some(Confirm::CloseTabs(_))));
+        drop(app);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_all_waits_for_each_file_before_closing() {
+        let (mut app, _, dir, worker) = fixture();
+        for name in ["one.txt", "two.txt"] {
+            let path = dir.join(name);
+            app.add_file_tab(&path, "old".into(), false, Encoding::Utf8);
+            let Tab::File(doc) = app.tabs.last_mut().unwrap() else { panic!() };
+            doc.text = name.into();
+            doc.version += 1;
+        }
+        app.save_all(Some(Confirm::CloseTabs(vec![0, 1])));
+        assert_eq!(app.tabs.len(), 2);
+        wait(|| {
+            app.poll_document_saves();
+            !app.save_batch_pending()
+        });
+        assert!(app.tabs.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("one.txt")).unwrap(), "one.txt");
+        assert_eq!(fs::read_to_string(dir.join("two.txt")).unwrap(), "two.txt");
+        drop(app);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_and_new_edits_keep_tabs_open() {
+        let (mut app, _, dir, worker) = fixture();
+        let path = dir.join("missing").join("one.txt");
+        app.add_file_tab(&path, "old".into(), false, Encoding::Utf8);
+        doc(&mut app).text = "changed".into();
+        doc(&mut app).version += 1;
+        app.save_all(Some(Confirm::CloseTabs(vec![0])));
+        wait(|| {
+            app.poll_document_saves();
+            !app.save_batch_pending()
+        });
+        assert!(matches!(app.confirm, Some(Confirm::CloseTabs(_))));
+        assert!(doc(&mut app).dirty());
+        app.confirm = None;
+        fs::create_dir(dir.join("missing")).unwrap();
+        app.save_all(Some(Confirm::CloseTabs(vec![0])));
+        doc(&mut app).text = "newer edit".into();
+        doc(&mut app).version += 1;
+        wait(|| {
+            app.poll_document_saves();
+            !app.save_batch_pending()
+        });
+        assert_eq!(app.tabs.len(), 1);
+        assert!(doc(&mut app).dirty());
+        drop(app);
+        worker.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

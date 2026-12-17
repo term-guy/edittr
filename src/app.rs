@@ -27,6 +27,7 @@ mod notes;
 mod notes_panel;
 mod outline;
 mod problems;
+mod recovery;
 mod rename_file;
 mod repositories;
 mod run_tasks;
@@ -84,6 +85,8 @@ struct Doc {
     path: PathBuf,
     /// Never saved: saving asks for a name (see new_file.rs).
     untitled: bool,
+    /// Recovered copies require an explicit save, even for an empty file.
+    recovered: bool,
     text: String,
     saved: String,
     crlf: bool,
@@ -144,6 +147,7 @@ impl Doc {
             id,
             path: path.to_path_buf(),
             untitled: false,
+            recovered: false,
             saved: text.clone(),
             disk: None,
             crlf,
@@ -240,10 +244,11 @@ impl Doc {
     }
 
     fn differs_from_saved(&self) -> bool {
-        self.crlf != self.saved_crlf || self.encoding != self.saved_encoding || self.text != self.saved
+        self.recovered || self.crlf != self.saved_crlf || self.encoding != self.saved_encoding || self.text != self.saved
     }
 
     fn mark_saved(&mut self, text: String, crlf: bool, encoding: Encoding) {
+        self.recovered = false;
         self.saved = text;
         self.saved_crlf = crlf;
         self.saved_encoding = encoding;
@@ -568,6 +573,28 @@ struct VcsJob {
     rx: Receiver<Result<String, String>>,
 }
 
+#[derive(Clone, Copy)]
+enum OpenKind {
+    File,
+    Folder,
+}
+
+impl OpenKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::File => "Open file",
+            Self::Folder => "Open folder",
+        }
+    }
+
+    fn pick(self, dialog: rfd::FileDialog) -> Option<PathBuf> {
+        match self {
+            Self::File => dialog.pick_file(),
+            Self::Folder => dialog.pick_folder(),
+        }
+    }
+}
+
 pub struct App {
     ctx: egui::Context,
     /// Window title last sent (sending it every frame costs a platform call).
@@ -691,7 +718,7 @@ pub struct App {
     /// Terms highlighted with Ctrl/Cmd+Shift+H, in every editor of this window.
     highlights: Vec<editor::highlights::Highlight>,
     confirm: Option<Confirm>,
-    open_folder_requested: bool,
+    open_request: Option<OpenKind>,
     /// The requested folder opens in a new window instead of this one.
     open_folder_in_new_window: bool,
     new_entry: Option<new_file::NewEntry>,
@@ -699,7 +726,7 @@ pub struct App {
     save_as_request: Option<u64>,
     /// The user chose to quit without saving: let the next close request through.
     quit_confirmed: bool,
-    open_folder: Option<String>,
+    open_folder: Option<(OpenKind, String)>,
     /// A folder chosen with Open Folder while another is open: ask where to open it.
     open_folder_choice: Option<PathBuf>,
     search: SearchState,
@@ -726,6 +753,7 @@ pub struct App {
     document_save: document_save::DocumentSave,
     settings_writer: SettingsWriter,
     sessions: session::Sessions,
+    recovery: Option<recovery::Recovery>,
     /// Collapsed folders in the Changes tree, keyed "S:<path>" (staged) or "U:<path>".
     changes_collapsed: session::FolderSet<String>,
     /// Search-in-files matches in a document: ((doc id, version, search gen), byte ranges).
@@ -855,7 +883,7 @@ impl App {
             last_caret: None,
             highlights: Vec::new(),
             confirm: None,
-            open_folder_requested: false,
+            open_request: None,
             open_folder_in_new_window: false,
             new_entry: None,
             save_as_request: None,
@@ -881,6 +909,7 @@ impl App {
             fonts,
             settings_writer,
             sessions: session::Sessions::new(session_writer, startup.window.clone()),
+            recovery: recovery::Recovery::start(),
             changes_collapsed: session::FolderSet::default(),
             status_gen: 0,
             search_marks: None,
@@ -973,7 +1002,7 @@ impl App {
     }
 
     fn request_open_folder(&mut self, new_window: bool) {
-        self.open_folder_requested = true;
+        self.open_request = Some(OpenKind::Folder);
         self.open_folder_in_new_window = new_window;
     }
 
@@ -1010,9 +1039,9 @@ impl App {
         }
     }
 
-    fn open_requested_folder(&mut self, frame: &eframe::Frame) {
-        if !std::mem::take(&mut self.open_folder_requested)
-            || self.quick_open.is_some()
+    fn open_requested_path(&mut self, frame: &eframe::Frame) {
+        let Some(kind) = self.open_request.take() else { return };
+        if self.quick_open.is_some()
             || self.picker.is_some()
             || self.confirm.is_some()
             || self.deletion.is_some()
@@ -1025,25 +1054,32 @@ impl App {
             return;
         }
 
-        let mut picker = rfd::FileDialog::new().set_title("Open folder").set_parent(frame);
+        let mut picker = rfd::FileDialog::new().set_title(kind.title()).set_parent(frame);
         if let Some(root) = &self.root {
             picker = picker.set_directory(root);
         }
         #[cfg(target_os = "linux")]
-        let (path, failed) = folder_picker::pick_folder(picker);
+        let (path, failed) = folder_picker::pick(kind, picker);
         #[cfg(not(target_os = "linux"))]
-        let path = picker.pick_folder();
+        let path = kind.pick(picker);
 
         if let Some(path) = path {
             match workspace::canonical(&path) {
-                Ok(path) => self.open_picked_folder(path),
+                Ok(path) => self.open_picked_path(kind, path),
                 Err(err) => self.message = format!("Could not open {}: {err}", path.display()),
             }
         }
 
         #[cfg(target_os = "linux")]
         if failed {
-            self.open_folder = Some(self.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default());
+            self.open_folder = Some((kind, self.root.as_ref().map(|r| r.display().to_string()).unwrap_or_default()));
+        }
+    }
+
+    fn open_picked_path(&mut self, kind: OpenKind, path: PathBuf) {
+        match kind {
+            OpenKind::File => self.open_file(&path),
+            OpenKind::Folder => self.open_picked_folder(path),
         }
     }
 
@@ -1675,6 +1711,14 @@ impl App {
     }
 
     // --------------------------------------------------------------- tabs
+
+    /// Document commands follow the focused pane, including the working copy of a live diff.
+    fn focused_document_index(&self) -> usize {
+        if let Some(index) = self.split.filter(|_| self.split_focused) {
+            return index;
+        }
+        self.live_diff_doc(self.active).unwrap_or(self.active)
+    }
 
     fn activate_tab(&mut self, index: usize) {
         self.active = index;
@@ -2400,7 +2444,7 @@ impl App {
             .collect();
         st.rx = Some(search::spawn(
             root,
-            move || project_files(&list_root, vcs, &ignored),
+            move || project_files_for_search(&list_root, vcs, &ignored),
             open,
             st.opts.clone(),
             st.cancel.clone(),
@@ -2418,10 +2462,33 @@ impl App {
                     st.total += f.hits.len();
                     st.results.push(f);
                 }
-                search::Msg::Done { files, truncated } => {
-                    let more = if truncated { " (stopped early, too many results)" } else { "" };
+                search::Msg::Done {
+                    files,
+                    truncated,
+                    skipped,
+                    walk_limited,
+                } => {
+                    let mut warnings = Vec::new();
+                    if truncated {
+                        warnings.push("result limit reached".to_string());
+                    }
+                    let limited = st.results.iter().filter(|f| f.truncated).count();
+                    if limited > 0 {
+                        warnings.push(format!("matches omitted in {limited} file(s)"));
+                    }
+                    if skipped > 0 {
+                        warnings.push(format!("{skipped} skipped (too large, unreadable or binary)"));
+                    }
+                    if walk_limited {
+                        warnings.push("file listing stopped at 50,000 files".to_string());
+                    }
+                    let more = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — incomplete: {}", warnings.join(", "))
+                    };
                     st.summary = match st.total {
-                        0 => format!("No results in {files} files"),
+                        0 => format!("No results in {files} files{more}"),
                         n => format!("{n} results in {} of {files} files{more}", st.results.len()),
                     };
                     st.rx = None;
@@ -2615,7 +2682,7 @@ impl App {
                         let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(row_response.id).max_rect(button_rect));
                         if buttons
                             .add_enabled(can_replace, egui::Button::new("Replace").small())
-                            .on_hover_text("Replace all matches in this file")
+                            .on_hover_text("Replace all eligible matches in this file, including matches omitted from the results")
                             .clicked()
                         {
                             replace_file = Some(st.results[fi].rel.clone());
@@ -2648,7 +2715,7 @@ impl App {
                             job.append(&format!("  {dir}"), 0.0, fmt(vis.weak_text_color()));
                             let g = painter.layout_job(job);
                             painter.galley(egui::pos2(rect.left() + 2.0, y - g.size().y / 2.0), g, vis.text_color());
-                            let count = f.hits.len().to_string();
+                            let count = format!("{}{}", f.hits.len(), if f.truncated { "+" } else { "" });
                             let cg = painter.layout_no_wrap(count, count_font.clone(), vis.text_color());
                             let pill = egui::Rect::from_center_size(
                                 egui::pos2(rect.right() - 6.0 - cg.size().x / 2.0 - 4.0, y),
@@ -2671,7 +2738,11 @@ impl App {
                                     }
                                 });
                             }
-                            resp.on_hover_text(&f.rel);
+                            resp.on_hover_text(if f.truncated {
+                                format!("{} — more matches omitted", f.rel)
+                            } else {
+                                f.rel.clone()
+                            });
                         }
                         SearchRow::Hit(fi, hi) => {
                             let h = &st.results[fi].hits[hi];
@@ -2782,7 +2853,12 @@ impl App {
                     self.run_command(Command::OpenFolder);
                 }
                 folder.context_menu(|ui| {
-                    for command in [Command::OpenFolder, Command::OpenFolderInNewWindow, Command::NewWindow] {
+                    for command in [
+                        Command::OpenFile,
+                        Command::OpenFolder,
+                        Command::OpenFolderInNewWindow,
+                        Command::NewWindow,
+                    ] {
                         let entry = commands::entry(command);
                         if ui
                             .add(egui::Button::new(entry.title).shortcut_text(entry.shortcut_text(ui.ctx())))
@@ -2911,6 +2987,12 @@ impl App {
                 .clicked()
             {
                 self.request_open_folder(false);
+            }
+            if ui
+                .add(egui::Button::new(format!("{} Open File…", ic::FILE)).min_size(egui::vec2(220.0, 30.0)))
+                .clicked()
+            {
+                self.run_command(Command::OpenFile);
             }
             if ui
                 .add(egui::Button::new(format!("{} New File", ic::FILE_PLUS)).min_size(egui::vec2(220.0, 30.0)))
@@ -4106,12 +4188,13 @@ impl App {
         }
 
         self.open_folder_choice_dialog(ctx);
-        // Open folder
-        if let Some(path) = &mut self.open_folder {
+        // Linux fallback when a native picker isn't available.
+        if let Some((kind, path)) = &mut self.open_folder {
+            let kind = *kind;
             let mut done = None;
             egui::Modal::new(egui::Id::unique("open_folder")).show(ctx, |ui| {
                 ui.set_width(480.0);
-                ui.heading("Open folder");
+                ui.heading(kind.title());
                 let r = ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY));
                 r.request_focus();
                 ui.horizontal(|ui| {
@@ -4126,12 +4209,13 @@ impl App {
             match done {
                 Some(true) => {
                     let p = expand_home(path.trim());
-                    if p.is_dir() {
-                        let p = workspace::canonical(&p).unwrap_or(p);
-                        self.open_folder = None;
-                        self.open_picked_folder(p);
-                    } else {
-                        self.message = format!("Not a directory: {}", p.display());
+                    match kind {
+                        OpenKind::File if !p.is_file() => self.message = format!("Not a file: {}", p.display()),
+                        OpenKind::Folder if !p.is_dir() => self.message = format!("Not a directory: {}", p.display()),
+                        _ => {
+                            self.open_folder = None;
+                            self.open_picked_path(kind, workspace::canonical(&p).unwrap_or(p));
+                        }
                     }
                 }
                 Some(false) => self.open_folder = None,
@@ -4176,6 +4260,12 @@ impl App {
             }
         }
 
+        // A modal keeps the affected tabs stable while asynchronous saves finish.
+        if self.save_batch_pending() {
+            egui::Modal::new(egui::Id::unique("saving_batch")).show(ctx, |ui| {
+                ui.label("Saving files…");
+            });
+        }
         // Confirmations
         if let Some(c) = &self.confirm {
             let text = match c {
@@ -4196,9 +4286,9 @@ impl App {
                         .collect();
                     let files = match dirty.as_slice() {
                         [] => None,
-                        [one] => Some(format!("{one} has unsaved changes. Close it and discard them?")),
+                        [one] => Some(format!("{one} has unsaved changes. Save changes before closing?")),
                         many => Some(format!(
-                            "{} files have unsaved changes ({}). Close them and discard the changes?",
+                            "{} files have unsaved changes ({}). Save changes before closing?",
                             many.len(),
                             many.join(", ")
                         )),
@@ -4221,8 +4311,8 @@ impl App {
                 Confirm::ReopenEncoding(_, encoding, name) => {
                     format!("{name} has unsaved changes. Discard them and reopen with {}?", encoding.label())
                 }
-                Confirm::SwitchWorkspace(_) => "Discard unsaved changes and open the folder?".into(),
-                Confirm::CloseFolder => "Discard unsaved changes and close the folder?".into(),
+                Confirm::SwitchWorkspace(_) => "Save changes before opening the folder?".into(),
+                Confirm::CloseFolder => "Save changes before closing the folder?".into(),
                 Confirm::Quit => {
                     let dirty: Vec<String> = self
                         .tabs
@@ -4233,9 +4323,9 @@ impl App {
                         })
                         .collect();
                     match dirty.as_slice() {
-                        [one] => format!("{one} has unsaved changes.\nQuit edittr and discard them?"),
+                        [one] => format!("{one} has unsaved changes.\nSave changes before quitting?"),
                         many => format!(
-                            "{} files have unsaved changes:\n{}\n\nQuit edittr and discard them?",
+                            "{} files have unsaved changes:\n{}\n\nSave changes before quitting?",
                             many.len(),
                             many.join("\n")
                         ),
@@ -4283,28 +4373,48 @@ impl App {
                 | Confirm::Discard(_)
                 | Confirm::DiscardFolder(..) => "Discard",
             };
+            let dirty_count = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, tab)| {
+                    matches!(tab, Tab::File(doc) if doc.dirty())
+                        && match c {
+                            Confirm::CloseTabs(indices) => indices.contains(i),
+                            Confirm::SwitchWorkspace(_) | Confirm::CloseFolder | Confirm::Quit => true,
+                            _ => false,
+                        }
+                })
+                .count();
             let mut answer = None;
             egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
                 ui.label(text);
                 ui.horizontal(|ui| {
+                    if dirty_count > 0 && ui.button(if dirty_count == 1 { "Save" } else { "Save All" }).clicked() {
+                        answer = Some(2);
+                    }
                     if ui.button(button).clicked() {
-                        answer = Some(true);
+                        answer = Some(1);
                     }
                     if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                        answer = Some(false);
+                        answer = Some(0);
                     }
                 });
             });
             if let Some(yes) = answer {
                 let c = self.confirm.take().unwrap();
-                if !yes && let Confirm::CloseTerminal(id, _) = c {
+                if yes == 2 {
+                    self.save_all(Some(c));
+                } else if yes == 0
+                    && let Confirm::CloseTerminal(id, _) = c
+                {
                     // Back to the program.
                     self.reveal_terminal(id, true);
-                } else if yes {
+                } else if yes == 1 {
                     match c {
                         Confirm::CloseTabs(idx) => self.close_tabs(idx, true),
                         Confirm::ReopenEncoding(id, encoding, _) => self.start_reopen_with_encoding(id, encoding),
-                        Confirm::SwitchWorkspace(root) => self.restore_workspace(Some(root), None),
+                        Confirm::SwitchWorkspace(root) => self.switch_workspace_confirmed(root),
                         Confirm::CloseFolder => self.close_folder(true),
                         Confirm::Discard(f) => {
                             if let Some(repo) = &self.repo {
@@ -4336,6 +4446,10 @@ impl App {
     /// Closing the window (or quitting) with unsaved changes asks first.
     fn confirm_quit(&mut self, ctx: &egui::Context) {
         if !ctx.input(|i| i.viewport().close_requested()) || self.quit_confirmed {
+            return;
+        }
+        if self.save_batch_pending() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
         if self.tabs.iter().any(|t| matches!(t, Tab::File(d) if d.dirty())) {
@@ -4392,7 +4506,7 @@ impl eframe::App for App {
         self.terminal_panel(ui);
         self.call_hierarchy_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
-        self.open_requested_folder(frame);
+        self.open_requested_path(frame);
         self.pick_notes_folder(frame);
         self.save_as_dialog(frame);
         self.insert_image_dialog(frame);
@@ -4402,6 +4516,7 @@ impl eframe::App for App {
         self.project_replace_modal(&ctx);
         self.assist_ui(&ctx);
         self.explorer_delete_shortcut(&ctx);
+        self.recovery_ui(&ctx);
         self.record_session(false);
         #[cfg(feature = "tour")]
         if let Some(mut t) = self.tour.take() {
@@ -4412,6 +4527,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.record_session(true);
+        if let Some(recovery) = &mut self.recovery {
+            recovery.finish();
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -4534,7 +4652,7 @@ mod folder_picker {
         fn flush(&self) {}
     }
 
-    pub(super) fn pick_folder(picker: rfd::FileDialog) -> (Option<std::path::PathBuf>, bool) {
+    pub(super) fn pick(kind: super::OpenKind, picker: rfd::FileDialog) -> (Option<std::path::PathBuf>, bool) {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             if log::set_logger(&PickerLog).is_ok() {
@@ -4542,7 +4660,7 @@ mod folder_picker {
             }
         });
         FAILED.set(false);
-        let path = picker.pick_folder();
+        let path = kind.pick(picker);
         (path, FAILED.get())
     }
 }
@@ -5559,11 +5677,19 @@ fn receive<T>(rx: &mut Option<Receiver<T>>) -> Option<T> {
 /// Root-relative files from version control (tracked and untracked, excluding ignored
 /// paths) or a directory walk that skips common build dirs.
 fn project_files(root: &Path, vcs: Option<Vcs>, ignored: &[String]) -> Vec<String> {
+    project_files_for_search(root, vcs, ignored).0
+}
+
+/// Return whether the fallback directory walk omitted files beyond its limit.
+fn project_files_for_search(root: &Path, vcs: Option<Vcs>, ignored: &[String]) -> (Vec<String>, bool) {
     if let Some(mut files) = vcs::list_files(root, vcs) {
         files.retain(|rel| !workspace::is_ignored(rel, ignored) && !crate::clangd::is_index_path(Path::new(rel)));
-        files
+        (files, false)
     } else {
-        walk_files(root, 50_000, ignored)
+        let mut files = walk_files(root, 50_001, ignored);
+        let limited = files.len() > 50_000;
+        files.truncate(50_000);
+        (files, limited)
     }
 }
 

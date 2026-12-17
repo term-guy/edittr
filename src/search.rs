@@ -118,11 +118,17 @@ pub struct Hit {
 pub struct FileHits {
     pub rel: String,
     pub hits: Vec<Hit>,
+    pub truncated: bool,
 }
 
 pub enum Msg {
     File(FileHits),
-    Done { files: usize, truncated: bool },
+    Done {
+        files: usize,
+        truncated: bool,
+        skipped: usize,
+        walk_limited: bool,
+    },
     Error(String),
 }
 
@@ -167,7 +173,7 @@ pub fn build_regex(opts: &Options) -> Result<Regex, String> {
 /// open files, then project order.
 pub fn spawn(
     base: PathBuf,
-    files: impl FnOnce() -> Vec<String> + Send + 'static,
+    files: impl FnOnce() -> (Vec<String>, bool) + Send + 'static,
     open: Vec<(String, String)>,
     opts: Options,
     cancel: Arc<AtomicBool>,
@@ -195,13 +201,17 @@ pub fn spawn(
         let mut total = 0;
         let mut searched = 0;
         let send = |rel: String, mut hits: Vec<Hit>, total: &mut usize| -> bool {
+            let truncated = hits.len() > MAX_HITS_PER_FILE || hits.len() > MAX_HITS - *total;
+            hits.truncate(MAX_HITS_PER_FILE);
             hits.truncate(MAX_HITS - *total);
             *total += hits.len();
-            let ok = tx.send(Msg::File(FileHits { rel, hits })).is_ok();
+            let ok = tx.send(Msg::File(FileHits { rel, hits, truncated })).is_ok();
             ctx.request_repaint();
             ok
         };
 
+        let mut truncated = false;
+        let mut skipped_files = 0;
         // 1. Open files, from memory: instant results for what the user is working on.
         let mut seen = HashSet::new();
         for (rel, text) in open {
@@ -211,27 +221,32 @@ pub fn spawn(
             searched += 1;
             if total < MAX_HITS && (!literal || re.is_match(&text)) {
                 let skip = skipped(&opts, &lang_of(&rel), &text);
-                let hits = search_text(&re, &text, MAX_HITS_PER_FILE, &skip);
+                let hits = search_text(&re, &text, MAX_HITS_PER_FILE + 1, &skip);
                 if !hits.is_empty() && !send(rel, hits, &mut total) {
                     return;
                 }
             }
+            if total >= MAX_HITS {
+                truncated = true;
+                break;
+            }
         }
 
         // 2. The rest of the project, in parallel.
-        let files: Vec<String> = files().into_iter().filter(|f| !seen.contains(f) && filter.allows(f)).collect();
+        let (listed, walk_limited) = files();
+        let files: Vec<String> = listed.into_iter().filter(|f| !seen.contains(f) && filter.allows(f)).collect();
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
         let (wtx, wrx) = channel::<(usize, Option<Vec<Hit>>)>();
-        let mut truncated = false;
+        let already_truncated = truncated;
         std::thread::scope(|s| {
             for _ in 0..threads {
                 let wtx = wtx.clone();
                 let (files, next, stop, cancel, re, base, opts) = (&files, &next, &stop, &cancel, &re, &base, &opts);
                 s.spawn(move || {
                     loop {
-                        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        if already_truncated || stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
                             return;
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -252,7 +267,10 @@ pub fn spawn(
                 while let Some(r) = pending.remove(&emit) {
                     let rel = &files[emit];
                     emit += 1;
-                    let Some(hits) = r else { continue };
+                    let Some(hits) = r else {
+                        skipped_files += 1;
+                        continue;
+                    };
                     searched += 1;
                     if hits.is_empty() || truncated {
                         continue;
@@ -274,6 +292,8 @@ pub fn spawn(
         let _ = tx.send(Msg::Done {
             files: searched,
             truncated,
+            skipped: skipped_files,
+            walk_limited,
         });
         ctx.request_repaint();
     });
@@ -291,7 +311,7 @@ fn search_file(path: &Path, re: &Regex, literal: bool, opts: &Options, rel: &str
         return Some(Vec::new());
     }
     let skip = skipped(opts, &lang_of(rel), &text);
-    Some(search_text(re, &text, MAX_HITS_PER_FILE, &skip))
+    Some(search_text(re, &text, MAX_HITS_PER_FILE + 1, &skip))
 }
 
 pub fn read_searchable(path: &Path) -> Option<Vec<u8>> {
@@ -459,16 +479,73 @@ mod tests {
     }
 
     #[test]
+    fn reports_per_file_and_global_limits_in_open_buffers() {
+        let open = (0..21).map(|i| (format!("{i}.txt"), "word ".repeat(1001))).collect();
+        let rx = spawn(
+            PathBuf::new(),
+            || (Vec::new(), true),
+            open,
+            opts("word"),
+            Arc::new(AtomicBool::new(false)),
+            egui::Context::default(),
+        );
+        let mut total = 0;
+        let mut limited = 0;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+                Msg::File(f) => {
+                    total += f.hits.len();
+                    limited += usize::from(f.truncated);
+                }
+                Msg::Done {
+                    truncated, walk_limited, ..
+                } => {
+                    assert!(truncated);
+                    assert!(walk_limited);
+                    break;
+                }
+                Msg::Error(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(total, MAX_HITS);
+        assert_eq!(limited, 20);
+    }
+
+    #[test]
+    fn exact_per_file_limit_is_not_marked_incomplete() {
+        let rx = spawn(
+            PathBuf::new(),
+            || (Vec::new(), false),
+            vec![("a.txt".into(), "word ".repeat(MAX_HITS_PER_FILE))],
+            opts("word"),
+            Arc::new(AtomicBool::new(false)),
+            egui::Context::default(),
+        );
+        match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
+            Msg::File(f) => assert!(!f.truncated),
+            _ => panic!("expected file"),
+        }
+    }
+
+    #[test]
     fn background_search_over_folder() {
         let dir = std::env::temp_dir().join(format!("edittr-search-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "hello\r\nworld hello\r\n").unwrap();
         std::fs::write(dir.join("sub/b.rs"), "fn hello() {}").unwrap();
         std::fs::write(dir.join("bin.dat"), b"hello\0\0").unwrap();
-        let files = vec!["a.txt".to_string(), "sub/b.rs".into(), "bin.dat".into(), "missing".into()];
+        let large = File::create(dir.join("large.txt")).unwrap();
+        large.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let files = vec![
+            "a.txt".to_string(),
+            "sub/b.rs".into(),
+            "bin.dat".into(),
+            "missing".into(),
+            "large.txt".into(),
+        ];
         let rx = spawn(
             dir.clone(),
-            move || files,
+            move || (files, false),
             vec![("sub/b.rs".into(), "unsaved hello\nhello".into())],
             opts("hello"),
             Arc::new(AtomicBool::new(false)),
@@ -478,9 +555,16 @@ mod tests {
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() {
                 Msg::File(f) => found.push((f.rel, f.hits.iter().map(|h| (h.line, h.cols.clone())).collect::<Vec<_>>())),
-                Msg::Done { files, truncated } => {
+                Msg::Done {
+                    files,
+                    truncated,
+                    skipped,
+                    walk_limited,
+                } => {
                     assert_eq!(files, 2); // open b.rs + a.txt; binary and missing skipped
                     assert!(!truncated);
+                    assert_eq!(skipped, 3);
+                    assert!(!walk_limited);
                     break;
                 }
                 Msg::Error(e) => panic!("{e}"),

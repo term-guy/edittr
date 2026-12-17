@@ -123,7 +123,13 @@ impl App {
                 if plan.occurrences == 0 {
                     self.message = "No replaceable matches found".into();
                     self.start_search(ctx);
-                } else if plan.request.file.is_none() {
+                } else if plan.request.file.as_ref().is_none_or(|file| {
+                    self.search
+                        .results
+                        .iter()
+                        .find(|f| &f.rel == file)
+                        .is_none_or(|f| f.truncated || plan.occurrences > f.hits.len())
+                }) {
                     self.search_replace.confirmation = Some(plan);
                 } else {
                     self.apply_project_replace(ctx, plan);
@@ -139,11 +145,14 @@ impl App {
         let Some(plan) = &self.search_replace.confirmation else { return };
         let modal = egui::Modal::new(egui::Id::unique("replace-in-files")).show(ctx, |ui| {
             ui.heading("Replace in files");
-            ui.label(format!(
-                "Replace {} occurrences in {} files?",
-                plan.occurrences,
-                plan.buffers.len() + plan.disk.len()
-            ));
+            ui.set_width(400.0);
+            let scope = plan
+                .request
+                .file
+                .clone()
+                .unwrap_or_else(|| format!("{} files", plan.buffers.len() + plan.disk.len()));
+            ui.label(format!("Replace {} occurrences in {scope}?", plan.occurrences));
+            ui.weak("This includes eligible matches beyond the displayed results.");
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
                     ui.close();

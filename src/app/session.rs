@@ -193,13 +193,19 @@ impl App {
         if self.root.as_ref() == Some(&root) {
             return;
         }
+        if self.tabs.iter().any(|tab| matches!(tab, Tab::File(doc) if doc.dirty())) {
+            self.confirm = Some(Confirm::SwitchWorkspace(root));
+        } else {
+            self.switch_workspace_confirmed(root);
+        }
+    }
+
+    pub(super) fn switch_workspace_confirmed(&mut self, root: PathBuf) {
         if !crate::session::enabled() {
             let ignored = workspace::load_ignored(&root);
             let search_filters = workspace::load_search_filters(&root);
             self.activate_root(root, ignored);
             self.apply_search_filters(search_filters);
-        } else if self.tabs.iter().any(|tab| matches!(tab, Tab::File(doc) if doc.dirty())) {
-            self.confirm = Some(Confirm::SwitchWorkspace(root));
         } else {
             self.restore_workspace(Some(root), None);
         }

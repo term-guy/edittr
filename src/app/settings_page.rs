@@ -315,7 +315,7 @@ impl App {
             picker = picker.set_directory(dir);
         }
         #[cfg(target_os = "linux")]
-        let (path, failed) = super::folder_picker::pick_folder(picker);
+        let (path, failed) = super::folder_picker::pick(super::OpenKind::Folder, picker);
         #[cfg(not(target_os = "linux"))]
         let (path, failed) = (picker.pick_folder(), false);
         if let Some(path) = path {

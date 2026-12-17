@@ -243,7 +243,13 @@ impl App {
         if self.record_shortcut(ctx) {
             return;
         }
-        if self.search_replace.confirming() || self.deletion.is_some() || self.renaming.is_some() || self.stash_dialog_open() {
+        if self.save_batch_pending()
+            || self.confirm.is_some()
+            || self.search_replace.confirming()
+            || self.deletion.is_some()
+            || self.renaming.is_some()
+            || self.stash_dialog_open()
+        {
             return;
         }
         // Mouse back / forward buttons.
@@ -290,6 +296,7 @@ impl App {
         match cmd {
             Command::Palette | Command::DocumentSymbols | Command::WorkspaceSymbols => self.start_picker(cmd),
             Command::SwitchSourceHeader => self.switch_source_header(),
+            Command::OpenFile => self.open_request = Some(super::OpenKind::File),
             Command::OpenFolder => self.request_open_folder(false),
             Command::OpenFolderInNewWindow => self.request_open_folder(true),
             Command::NewWindow => self.new_window(None),
@@ -424,23 +431,24 @@ impl App {
                 }
             }
             Command::Save => self.save_active(),
+            Command::SaveAll => self.save_all(None),
             Command::ReopenWithEncoding(encoding) => {
-                let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+                let index = self.focused_document_index();
                 self.reopen_with_encoding(index, encoding);
             }
             Command::SaveWithEncoding(encoding) => {
-                let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+                let index = self.focused_document_index();
                 self.save_with_encoding(index, encoding);
             }
             Command::ChangeLineEndings(crlf) => {
-                let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+                let index = self.focused_document_index();
                 self.change_line_endings(index, crlf);
             }
             Command::SaveAs => {
-                let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+                let index = self.focused_document_index();
                 self.request_save_as(index);
             }
-            Command::FormatDocument => self.format_document(self.active),
+            Command::FormatDocument => self.format_document(self.focused_document_index()),
             Command::CSettings => self.open_c_settings(),
             Command::OpenSettings => self.open_settings(),
             Command::GenerateCompileDatabase => self.plan_compile_database(),
