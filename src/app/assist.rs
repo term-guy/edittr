@@ -190,7 +190,7 @@ impl App {
         let start = word_start(&doc.text, head);
         let ix = doc.ed.index(&doc.text, doc.version).clone();
         let pos = position(&doc.text, &ix, head);
-        let (text, revision) = (doc.text.clone(), (doc.id, doc.version));
+        let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, doc.version));
         let rx = background(&self.ctx, move || {
             let Some(client) = launch.wait() else { return Vec::new() };
             client.completion(&path, &text, revision, pos, TIMEOUT).unwrap_or_default()
@@ -236,7 +236,7 @@ impl App {
         let head = doc.ed.primary().head.min(doc.text.len());
         let ix = doc.ed.index(&doc.text, doc.version).clone();
         let pos = position(&doc.text, &ix, head);
-        let (text, revision) = (doc.text.clone(), (doc.id, doc.version));
+        let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, doc.version));
         let rx = background(&self.ctx, move || {
             let client = launch.wait()?;
             client.signature_help(&path, &text, revision, pos, TIMEOUT).ok().flatten()
@@ -458,7 +458,7 @@ impl App {
             {
                 let ix = doc.ed.index(&doc.text, doc.version).clone();
                 let p = position(&doc.text, &ix, b);
-                let (text, revision) = (doc.text.clone(), (doc.id, doc.version));
+                let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, doc.version));
                 hover.rx = Some(background(&self.ctx, move || {
                     let client = launch.wait()?;
                     client.hover(&path, &text, revision, p, TIMEOUT).ok().flatten()
@@ -504,7 +504,7 @@ impl App {
         };
         let ix = doc.ed.index(&doc.text, doc.version).clone();
         let p = position(&doc.text, &ix, start);
-        let (text, revision) = (doc.text.clone(), (doc.id, doc.version));
+        let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, doc.version));
         let ignored: Vec<String> = self.ignored.clone();
         let root = self.root.clone();
         let rx = background(&self.ctx, move || {
@@ -683,13 +683,6 @@ impl App {
         }
         if let Some((path, line, cols)) = open {
             self.open_at(&path, line, cols);
-        }
-        // Keep polling while a request is pending (results also request a repaint).
-        let pending = self.assist.hover.as_ref().is_some_and(|h| h.rx.is_some())
-            || self.assist.completion.as_ref().is_some_and(|p| p.rx.is_some())
-            || self.assist.signature.as_ref().is_some_and(|s| s.rx.is_some());
-        if pending {
-            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }

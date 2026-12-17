@@ -36,6 +36,7 @@ mod semantic;
 mod session;
 mod settings_page;
 mod shortcuts_page;
+mod snapshot;
 mod stash;
 mod tab_field;
 mod terminals;
@@ -67,6 +68,45 @@ const FALLBACK_POLL: Duration = Duration::from_secs(3);
 const ACTIVITY_POLL: Duration = Duration::from_millis(250);
 const HIGHLIGHT_LIMIT: usize = 1_000_000; // bytes; bigger files are shown as plain text
 type DirEntries = Vec<(PathBuf, bool)>;
+
+struct ExplorerRows {
+    root: PathBuf,
+    revision: u64,
+    rows: Vec<(PathBuf, bool, usize)>,
+}
+
+fn flatten_explorer_rows(
+    root: &Path,
+    tree: &HashMap<PathBuf, DirEntries>,
+    expanded: &session::FolderSet<PathBuf>,
+    rows: &mut Vec<(PathBuf, bool, usize)>,
+    requested: &mut HashSet<PathBuf>,
+    loading: &HashSet<PathBuf>,
+) {
+    // Keep one iterator per expanded ancestor rather than copying every sibling onto the stack.
+    let Some(entries) = tree.get(root) else {
+        if !loading.contains(root) {
+            requested.insert(root.to_owned());
+        }
+        return;
+    };
+    let mut stack = vec![entries.iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some((path, is_dir)) = iter.next() else {
+            stack.pop();
+            continue;
+        };
+        rows.push((path.clone(), *is_dir, stack.len() - 1));
+        if *is_dir && expanded.contains(path) {
+            if let Some(children) = tree.get(path) {
+                stack.push(children.iter());
+            } else if !loading.contains(path) {
+                requested.insert(path.clone());
+            }
+        }
+    }
+}
+
 /// Byte ranges of search-in-files matches in one document.
 type SearchMarks = Arc<Vec<std::ops::Range<usize>>>;
 struct LiveDiffMarks<'a> {
@@ -483,6 +523,8 @@ struct SearchState {
     results: Vec<FileHits>,
     total: usize,
     collapsed: HashSet<usize>,
+    rows: Vec<SearchRow>,
+    rows_dirty: bool,
     rx: Option<Receiver<search::Msg>>,
     cancel: Arc<AtomicBool>,
     summary: String,
@@ -494,9 +536,35 @@ struct SearchState {
     generation: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum SearchRow {
     File(usize),
     Hit(usize, usize),
+}
+
+impl SearchState {
+    fn append_result(&mut self, f: FileHits) {
+        self.total += f.hits.len();
+        if !self.rows_dirty {
+            let fi = self.results.len();
+            self.rows.push(SearchRow::File(fi));
+            self.rows.extend((0..f.hits.len()).map(|hi| SearchRow::Hit(fi, hi)));
+        }
+        self.results.push(f);
+    }
+
+    fn refresh_rows(&mut self) {
+        if self.rows_dirty {
+            self.rows.clear();
+            for (fi, f) in self.results.iter().enumerate() {
+                self.rows.push(SearchRow::File(fi));
+                if !self.collapsed.contains(&fi) {
+                    self.rows.extend((0..f.hits.len()).map(|hi| SearchRow::Hit(fi, hi)));
+                }
+            }
+            self.rows_dirty = false;
+        }
+    }
 }
 
 struct QuickOpen {
@@ -620,8 +688,11 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_doc_id: u64,
+    snapshot: snapshot::Snapshot,
 
     tree: HashMap<PathBuf, DirEntries>,
+    explorer_rows: Option<ExplorerRows>,
+    explorer_decorations: Option<(u64, HashMap<PathBuf, char>)>,
     tree_loading: HashSet<PathBuf>,
     tree_requested: HashSet<PathBuf>,
     tree_rx: Option<Receiver<HashMap<PathBuf, DirEntries>>>,
@@ -813,8 +884,11 @@ impl App {
             tabs: Vec::new(),
             active: 0,
             next_doc_id: 0,
+            snapshot: Default::default(),
             document_save: Default::default(),
             tree: HashMap::new(),
+            explorer_rows: None,
+            explorer_decorations: None,
             tree_loading: HashSet::new(),
             tree_requested: HashSet::new(),
             tree_rx: None,
@@ -973,6 +1047,7 @@ impl App {
         self.ignored.clear();
         self.reset_sidebar_ui();
         self.tree.clear();
+        self.explorer_rows = None;
         self.tree_loading.clear();
         self.tree_requested.clear();
         self.tree_rx = None;
@@ -1419,7 +1494,12 @@ impl App {
         }
         let Ok(rel) = doc.path.strip_prefix(&repo) else { return };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        let (text, version, ctx, crlf) = (doc.text.clone(), doc.version, ctx.clone(), doc.crlf);
+        let (text, version, ctx, crlf) = (
+            self.snapshot.get(doc.id, doc.version, &doc.text),
+            doc.version,
+            ctx.clone(),
+            doc.crlf,
+        );
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let res = match vcs {
@@ -1466,6 +1546,7 @@ impl App {
         self.poll_markers();
         self.start_refresh();
         if let Some(entries) = receive(&mut self.tree_rx) {
+            self.explorer_rows = None;
             self.tree
                 .extend(entries.into_iter().filter(|(dir, _)| self.tree_loading.contains(dir)));
         }
@@ -1669,7 +1750,7 @@ impl App {
             self.watcher = None;
             self.message = format!("File watcher unavailable. Checking for changes while focused: {error}");
         }
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
+        let focused = window_focused(ctx);
         let gained_focus = self.was_focused.replace(focused) == Some(false) && focused;
         if gained_focus {
             // Notes may have changed in other apps.
@@ -1817,8 +1898,19 @@ impl App {
                 {
                     doc.ed.set_sticky_outline(doc.version, scopes);
                 }
-                let marks: Vec<std::ops::Range<usize>> = split_find.matches(doc).map(<[_]>::to_vec).unwrap_or_default();
-                let out = editor(ui, doc, settings, None, &diags, &marks, 1, None, &[], highlights);
+                let marks = split_find.byte_matches(doc);
+                let out = editor(
+                    ui,
+                    doc,
+                    settings,
+                    None,
+                    &diags,
+                    marks.as_deref().map_or(&[], Vec::as_slice),
+                    1,
+                    None,
+                    &[],
+                    highlights,
+                );
                 split_find.after_editor(ui, doc);
                 goto = out.goto;
                 context_command = out.context_command;
@@ -2374,24 +2466,24 @@ impl App {
     /// Byte ranges of the current search-in-files query in the document of tab `i`,
     /// when that file is among the results (so filters and ignored folders apply).
     /// Recomputed from the live text, cached per document version and search.
-    fn search_marks(&mut self, i: usize) -> SearchMarks {
+    fn search_marks(&mut self, i: usize) -> Option<SearchMarks> {
         let st = &self.search;
         let (Some(Tab::File(doc)), Some(root)) = (self.tabs.get(i), &self.root) else {
-            return Arc::default();
+            return None;
         };
         if st.searched.query.is_empty() || st.results.is_empty() {
-            return Arc::default();
+            return None;
         }
         let key = (doc.id, doc.version, st.generation);
         if let Some((k, marks)) = &self.search_marks
             && *k == key
         {
-            return marks.clone();
+            return Some(marks.clone());
         }
         let rel = workspace::relative_path(root, &doc.path);
         let found = rel.is_some_and(|rel| st.results.iter().any(|f| f.rel == rel));
-        let marks: Vec<std::ops::Range<usize>> = match (found, search::build_regex(&st.searched)) {
-            (true, Ok(re)) => {
+        let marks: Vec<std::ops::Range<usize>> = match found.then(|| search::build_regex(&st.searched)) {
+            Some(Ok(re)) => {
                 let skip = search::skipped(&st.searched, &doc.lang, &doc.text);
                 re.find_iter(&doc.text)
                     .filter(|m| !m.is_empty() && !crate::comments::contains(&skip, m.start()))
@@ -2401,9 +2493,13 @@ impl App {
             }
             _ => Vec::new(),
         };
+        // A later batch may still add this file to the same search generation.
+        if !found && st.rx.is_some() {
+            return None;
+        }
         let marks = Arc::new(marks);
         self.search_marks = Some((key, marks.clone()));
-        marks
+        Some(marks)
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
@@ -2411,6 +2507,8 @@ impl App {
         let st = &mut self.search;
         st.cancel.store(true, Ordering::Relaxed);
         st.results.clear();
+        st.rows.clear();
+        st.rows_dirty = false;
         st.collapsed.clear();
         st.total = 0;
         st.error = None;
@@ -2455,12 +2553,10 @@ impl App {
 
     fn poll_search(&mut self, _ctx: &egui::Context) {
         let st = &mut self.search;
-        let Some(rx) = &st.rx else { return };
-        while let Ok(msg) = rx.try_recv() {
+        while let Some(Ok(msg)) = st.rx.as_ref().map(|rx| rx.try_recv()) {
             match msg {
                 search::Msg::File(f) => {
-                    st.total += f.hits.len();
-                    st.results.push(f);
+                    st.append_result(f);
                 }
                 search::Msg::Done {
                     files,
@@ -2644,21 +2740,18 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.small_button("Collapse all").clicked() {
                     st.collapsed = (0..st.results.len()).collect();
+                    st.rows_dirty = true;
                 }
                 if ui.small_button("Expand all").clicked() {
                     st.collapsed.clear();
+                    st.rows_dirty = true;
                 }
             });
         }
         ui.add_space(2.0);
 
-        let mut rows = Vec::with_capacity(st.total + st.results.len());
-        for (fi, f) in st.results.iter().enumerate() {
-            rows.push(SearchRow::File(fi));
-            if !st.collapsed.contains(&fi) {
-                rows.extend((0..f.hits.len()).map(|hi| SearchRow::Hit(fi, hi)));
-            }
-        }
+        st.refresh_rows();
+        let rows = &st.rows;
         let mut toggle_file = None;
         let mut replace_file = None;
         let mut open = None;
@@ -2768,10 +2861,11 @@ impl App {
                     }
                 }
             });
-        if let Some(fi) = toggle_file
-            && !self.search.collapsed.remove(&fi)
-        {
-            self.search.collapsed.insert(fi);
+        if let Some(fi) = toggle_file {
+            if !self.search.collapsed.remove(&fi) {
+                self.search.collapsed.insert(fi);
+            }
+            self.search.rows_dirty = true;
         }
         if let (Some((fi, hi)), Some(root)) = (open, &self.root) {
             let f = &self.search.results[fi];
@@ -2949,26 +3043,72 @@ impl App {
             });
         });
         ui.separator();
-        let decorations: HashMap<PathBuf, char> = self
-            .repo
+        if self
+            .explorer_decorations
             .as_ref()
-            .map(|r| {
-                self.status
-                    .unstaged
-                    .iter()
-                    .chain(&self.status.staged)
-                    .map(|c| (r.join(&c.path), c.code))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .is_none_or(|(generation, _)| *generation != self.status_gen)
+        {
+            let decorations = self
+                .repo
+                .as_ref()
+                .map(|r| {
+                    self.status
+                        .unstaged
+                        .iter()
+                        .chain(&self.status.staged)
+                        .map(|c| (r.join(&c.path), c.code))
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.explorer_decorations = Some((self.status_gen, decorations));
+        }
         let mut open = None;
-        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            self.tree_dir(ui, &root, 0, &decorations, &mut open);
-        });
+        self.explorer_list(ui, &root, &mut open);
         self.read_tree_entries();
         if let Some(p) = open {
             self.open_file(&p);
         }
+    }
+
+    fn explorer_list(&mut self, ui: &mut egui::Ui, root: &Path, open: &mut Option<PathBuf>) {
+        let revision = self.expanded.revision;
+        let cache = self
+            .explorer_rows
+            .take()
+            .filter(|c| c.root == root && c.revision == revision)
+            .unwrap_or_else(|| {
+                let mut rows = Vec::new();
+                flatten_explorer_rows(
+                    root,
+                    &self.tree,
+                    &self.expanded,
+                    &mut rows,
+                    &mut self.tree_requested,
+                    &self.tree_loading,
+                );
+                ExplorerRows {
+                    root: root.to_owned(),
+                    revision,
+                    rows,
+                }
+            });
+        let rows = &cache.rows;
+        let row_height = ui.spacing().interact_size.y;
+        let mut scroll = egui::ScrollArea::both().auto_shrink([false, false]);
+        if let Some(index) = self
+            .explorer_scroll_to
+            .as_ref()
+            .and_then(|path| rows.iter().position(|(row, _, _)| row == path))
+        {
+            scroll = scroll
+                .vertical_scroll_offset((index as f32 * (row_height + ui.spacing().item_spacing.y) - ui.available_height() / 2.0).max(0.0));
+        }
+        scroll.show_rows(ui, row_height, rows.len(), |ui, range| {
+            for (path, is_dir, depth) in &rows[range] {
+                self.tree_row(ui, path, *is_dir, *depth, open);
+            }
+        });
+        self.explorer_rows = Some(cache);
     }
 
     /// The editor area when no folder is open: open a folder or pick a recent one.
@@ -3117,100 +3257,89 @@ impl App {
         self.open_recent(open, forget);
     }
 
-    fn tree_dir(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize, deco: &HashMap<PathBuf, char>, open: &mut Option<PathBuf>) {
-        let Some(entries) = self.tree.get(dir).cloned() else {
-            if !self.tree_loading.contains(dir) {
-                self.tree_requested.insert(dir.to_path_buf());
-            }
-            return;
-        };
-        let active_path = self.active_path().map(Path::to_owned);
-        for (path, is_dir) in entries {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let selected = self.explorer_selection.as_ref().is_some_and(|s| s.path == path);
-            let id = ui.make_persistent_id(("explorer_row", &path));
-            let mut rect = ui.available_rect_before_wrap();
-            rect.max.y = rect.min.y + ui.spacing().interact_size.y;
-            let row_scope = egui::UiBuilder::new()
-                .scope_id(id)
-                .max_rect(rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center));
-            ui.scope_builder(row_scope, |ui| {
-                ui.add_space(depth as f32 * 12.0);
-                if is_dir {
-                    let expanded = self.expanded.contains(&path);
-                    let (caret, folder) = if expanded {
-                        (ic::CARET_DOWN, ic::FOLDER_OPEN)
-                    } else {
-                        (ic::CARET_RIGHT, ic::FOLDER)
-                    };
-                    let row = ui.selectable_label(
-                        selected || self.explorer_marked.as_ref() == Some(&path),
-                        format!("{caret} {folder} {name}"),
-                    );
-                    // A click opens, a press that moves drags (into the terminal).
-                    let row = row.interact(egui::Sense::click_and_drag());
-                    self.explorer_row(&row, &path, is_dir);
-                    if row.clicked() {
-                        if expanded {
-                            self.expanded.remove(&path);
-                        } else {
-                            self.expanded.insert(path.clone());
-                        }
-                    }
-                    row.context_menu(|ui| {
-                        if ui.button(format!("{} New File…", ic::FILE_PLUS)).clicked() {
-                            self.request_new_entry(Some(path.clone()), false);
-                            ui.close();
-                        }
-                        if ui.button(format!("{} New Folder…", ic::FOLDER_PLUS)).clicked() {
-                            self.request_new_entry(Some(path.clone()), true);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button(crate::reveal::LABEL).clicked() {
-                            self.reveal_in_file_manager(&path);
-                            ui.close();
-                        }
-                        self.file_history_menu(ui, &path, false);
-                        if let Some(rel) = self.root.as_deref().and_then(|root| workspace::relative_path(root, &path)) {
-                            let enabled = workspace::valid_folder(&rel) && !workspace::is_ignored(&rel, &self.ignored);
-                            if ui.add_enabled(enabled, egui::Button::new("Ignore folder in search")).clicked() {
-                                self.ignore_folder(rel, ui.ctx());
-                                ui.close();
-                            }
-                        }
-                        self.explorer_delete_menu(ui, &path, is_dir);
-                    });
+    fn tree_row(&mut self, ui: &mut egui::Ui, path: &Path, is_dir: bool, depth: usize, open: &mut Option<PathBuf>) {
+        let active = self.active_path() == Some(path);
+        let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let selected = self.explorer_selection.as_ref().is_some_and(|s| s.path == path);
+        let id = ui.make_persistent_id(("explorer_row", path));
+        let mut rect = ui.available_rect_before_wrap();
+        rect.max.y = rect.min.y + ui.spacing().interact_size.y;
+        let row_scope = egui::UiBuilder::new()
+            .scope_id(id)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(row_scope, |ui| {
+            ui.add_space(depth as f32 * 12.0);
+            if is_dir {
+                let expanded = self.expanded.contains(path);
+                let (caret, folder) = if expanded {
+                    (ic::CARET_DOWN, ic::FOLDER_OPEN)
                 } else {
-                    let mut text = RichText::new(format!("     {} {name}", ic::FILE));
-                    if let Some(&code) = deco.get(&path) {
-                        text = text.color(status_color(code));
+                    (ic::CARET_RIGHT, ic::FOLDER)
+                };
+                let row = ui.selectable_label(
+                    selected || self.explorer_marked.as_deref() == Some(path),
+                    format!("{caret} {folder} {name}"),
+                );
+                // A click opens, a press that moves drags (into the terminal).
+                let row = row.interact(egui::Sense::click_and_drag());
+                self.explorer_row(&row, path, is_dir);
+                if row.clicked() {
+                    if expanded {
+                        self.expanded.remove(path);
+                    } else {
+                        self.expanded.insert(path.to_owned());
                     }
-                    let active = active_path.as_deref() == Some(&path);
-                    if active && self.explorer_selection.is_some() && !selected {
-                        text = text.strong();
+                }
+                row.context_menu(|ui| {
+                    if ui.button(format!("{} New File…", ic::FILE_PLUS)).clicked() {
+                        self.request_new_entry(Some(path.to_owned()), false);
+                        ui.close();
                     }
-                    let row = ui.selectable_label(selected || (active && self.explorer_selection.is_none()), text);
-                    let row = row.interact(egui::Sense::click_and_drag());
-                    self.explorer_row(&row, &path, is_dir);
-                    if row.clicked() {
-                        *open = Some(path.clone());
+                    if ui.button(format!("{} New Folder…", ic::FOLDER_PLUS)).clicked() {
+                        self.request_new_entry(Some(path.to_owned()), true);
+                        ui.close();
                     }
-                    row.context_menu(|ui| {
-                        if ui.button(crate::reveal::LABEL).clicked() {
-                            self.reveal_in_file_manager(&path);
+                    ui.separator();
+                    if ui.button(crate::reveal::LABEL).clicked() {
+                        self.reveal_in_file_manager(path);
+                        ui.close();
+                    }
+                    self.file_history_menu(ui, path, false);
+                    if let Some(rel) = self.root.as_deref().and_then(|root| workspace::relative_path(root, path)) {
+                        let enabled = workspace::valid_folder(&rel) && !workspace::is_ignored(&rel, &self.ignored);
+                        if ui.add_enabled(enabled, egui::Button::new("Ignore folder in search")).clicked() {
+                            self.ignore_folder(rel, ui.ctx());
                             ui.close();
                         }
-                        self.file_history_menu(ui, &path, true);
-                        self.explorer_delete_menu(ui, &path, is_dir);
-                    });
+                    }
+                    self.explorer_delete_menu(ui, path, is_dir);
+                });
+            } else {
+                let mut text = RichText::new(format!("     {} {name}", ic::FILE));
+                if let Some(&code) = self.explorer_decorations.as_ref().and_then(|(_, deco)| deco.get(path)) {
+                    text = text.color(status_color(code));
                 }
-            });
-            if is_dir && self.expanded.contains(&path) {
-                self.tree_dir(ui, &path, depth + 1, deco, open);
+
+                if active && self.explorer_selection.is_some() && !selected {
+                    text = text.strong();
+                }
+                let row = ui.selectable_label(selected || (active && self.explorer_selection.is_none()), text);
+                let row = row.interact(egui::Sense::click_and_drag());
+                self.explorer_row(&row, path, is_dir);
+                if row.clicked() {
+                    *open = Some(path.to_owned());
+                }
+                row.context_menu(|ui| {
+                    if ui.button(crate::reveal::LABEL).clicked() {
+                        self.reveal_in_file_manager(path);
+                        ui.close();
+                    }
+                    self.file_history_menu(ui, path, true);
+                    self.explorer_delete_menu(ui, path, is_dir);
+                });
             }
-        }
+        });
     }
 
     fn invalidate_tree(&mut self, invalid: impl Fn(&Path) -> bool) {
@@ -3749,7 +3878,7 @@ impl App {
         if !self.markdown_pane(ui) {
             self.split_pane(ui);
         }
-        let marks: Vec<std::ops::Range<usize>> = self.find_matches().map(<[_]>::to_vec).unwrap_or_default();
+        let marks = self.find_matches();
         let global_marks = self.search_marks(active);
         // .editorconfig's indent wins over the one detected from the file.
         let editorconfig_indent = match self.tabs.get(active) {
@@ -3819,10 +3948,10 @@ impl App {
                         &self.settings,
                         inline,
                         &diags,
-                        &marks,
+                        marks.as_deref().map_or(&[], Vec::as_slice),
                         0,
                         None,
-                        &global_marks,
+                        global_marks.as_deref().map_or(&[], Vec::as_slice),
                         &self.highlights,
                     );
                     if let Some(idx) = out.goto {
@@ -3980,7 +4109,9 @@ impl App {
                 );
                 ui.separator();
                 // Keep the count fresh while idle.
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
+                if window_focused(ui.ctx()) {
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((doc, ext)) = &file {
@@ -4036,7 +4167,9 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(format!("Ln {}, Col {}", line + 1, col + 1)).weak()).truncate());
                 }
                 if let Some((first, _)) = activity.first() {
-                    ui.ctx().request_repaint_after(ACTIVITY_POLL);
+                    if window_focused(ui.ctx()) {
+                        ui.ctx().request_repaint_after(ACTIVITY_POLL);
+                    }
                     if file.is_some() {
                         ui.separator();
                     }
@@ -4516,6 +4649,10 @@ impl eframe::App for App {
         self.project_replace_modal(&ctx);
         self.assist_ui(&ctx);
         self.explorer_delete_shortcut(&ctx);
+        self.snapshot.retain(match self.tabs.get(self.active) {
+            Some(Tab::File(doc)) => Some((doc.id, doc.version)),
+            _ => None,
+        });
         self.recovery_ui(&ctx);
         self.record_session(false);
         #[cfg(feature = "tour")]
@@ -4609,6 +4746,10 @@ impl FrameStats {
         self.forget_before(now);
         (self.times.len(), self.cpu_ms)
     }
+}
+
+fn window_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().focused.unwrap_or(i.focused))
 }
 
 fn status_spinner(ui: &mut egui::Ui) -> egui::Response {
@@ -4733,15 +4874,6 @@ fn editor(
             .map(|(l0, c0, l1, c1, color, _)| (at(*l0, *c0)..at(*l1, *c1), *color))
             .collect()
     };
-    // Find matches (char ranges) to bytes.
-    let marks: Vec<std::ops::Range<usize>> = {
-        let ix = doc.ed.index(&doc.text, doc.version);
-        find_marks
-            .iter()
-            .take(10_000)
-            .map(|r| ix.char_to_byte(&doc.text, r.start)..ix.char_to_byte(&doc.text, r.end))
-            .collect()
-    };
     let dark = ui.visuals().dark_mode;
     let gutter_marks: Vec<(usize, Color32, bool)> = doc
         .markers
@@ -4766,7 +4898,7 @@ fn editor(
     let extras = editor::Extras {
         inline: inline.as_deref(),
         squiggles: &squiggles,
-        marks: &marks,
+        marks: find_marks,
         global_marks,
         gutter: decorations.gutter,
         gutter_button: decorations.button,
@@ -6042,5 +6174,183 @@ mod tests {
         ] {
             assert_eq!(language_name(ext), name, "extension {ext:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod row_cache_tests {
+    use super::*;
+
+    #[test]
+    fn explorer_reveals_an_offscreen_file_without_drawing_the_whole_tree() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = SettingsWriter::start();
+        let startup = Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let root = PathBuf::from("root");
+        app.tree
+            .insert(root.clone(), (0..5000).map(|i| (root.join(format!("target-{i}")), false)).collect());
+        let draw = |app: &mut App| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 400.))),
+                    ..Default::default()
+                },
+                |ui| app.explorer_list(ui, &root, &mut None),
+            );
+            frame.textures_delta.clear();
+            frame
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw(&mut app);
+        assert!(!first.is_empty() && first.len() < 40);
+        let rows = app.explorer_rows.as_ref().unwrap().rows.as_ptr();
+        app.explorer_scroll_to = Some(root.join("target-4800"));
+        let next = draw(&mut app);
+        assert!(next.iter().any(|s| s.contains("target-4800")));
+        assert!(app.explorer_scroll_to.is_none());
+        assert_eq!(app.explorer_rows.as_ref().unwrap().rows.as_ptr(), rows);
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "release benchmark"]
+    fn benchmark_explorer_rows() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = SettingsWriter::start();
+        let startup = Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let root = PathBuf::from("benchmark-root");
+        app.root = Some(root.clone());
+        app.tree.insert(
+            root.clone(),
+            (0..100_000).map(|i| (root.join(format!("file-{i:06}")), false)).collect(),
+        );
+        let mut start = std::time::Instant::now();
+        for frame_no in 0..101 {
+            if frame_no == 1 {
+                eprintln!("Explorer initial layout: {:?}", start.elapsed());
+                start = Instant::now();
+            }
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 800.))),
+                    ..Default::default()
+                },
+                |ui| app.explorer(ui),
+            );
+            frame.textures_delta.clear();
+        }
+        eprintln!("Explorer: 100 frames, 100000 rows: {:?}", start.elapsed());
+        assert_eq!(app.explorer_rows.as_ref().unwrap().rows.len(), 100_000);
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn flattened_rows_follow_expansion_and_request_missing_directories() {
+        let root = PathBuf::from("root");
+        let dir = root.join("dir");
+        let file = dir.join("file");
+        let mut tree = HashMap::new();
+        tree.insert(root.clone(), vec![(dir.clone(), true)]);
+        let mut expanded = session::FolderSet::default();
+        let mut requested = HashSet::new();
+        let mut rows = Vec::new();
+        flatten_explorer_rows(&root, &tree, &expanded, &mut rows, &mut requested, &HashSet::new());
+        assert_eq!(rows, vec![(dir.clone(), true, 0)]);
+        expanded.insert(dir.clone());
+        rows.clear();
+        flatten_explorer_rows(&root, &tree, &expanded, &mut rows, &mut requested, &HashSet::new());
+        assert!(requested.contains(&dir));
+        tree.insert(dir.clone(), vec![(file.clone(), false)]);
+        rows.clear();
+        flatten_explorer_rows(&root, &tree, &expanded, &mut rows, &mut HashSet::new(), &HashSet::new());
+        assert_eq!(rows, vec![(dir, true, 0), (file, false, 1)]);
+    }
+    fn search_test_file(n: usize) -> FileHits {
+        FileHits {
+            rel: String::new(),
+            truncated: false,
+            hits: (0..n)
+                .map(|_| search::Hit {
+                    line: 0,
+                    cols: 0..0,
+                    snippet: String::new(),
+                    highlight: 0..0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn search_rows_follow_appends_and_collapse() {
+        let mut st = SearchState::default();
+        st.append_result(search_test_file(2));
+        st.collapsed.insert(0);
+        st.rows_dirty = true;
+        st.append_result(search_test_file(1));
+        st.refresh_rows();
+        assert_eq!(st.rows, [SearchRow::File(0), SearchRow::File(1), SearchRow::Hit(1, 0)]);
+        st.collapsed.clear();
+        st.rows_dirty = true;
+        st.refresh_rows();
+        assert_eq!(
+            st.rows,
+            [
+                SearchRow::File(0),
+                SearchRow::Hit(0, 0),
+                SearchRow::Hit(0, 1),
+                SearchRow::File(1),
+                SearchRow::Hit(1, 0)
+            ]
+        );
+        st.append_result(search_test_file(1));
+        assert_eq!(st.rows.last(), Some(&SearchRow::Hit(2, 0)));
+    }
+
+    #[test]
+    #[ignore = "release performance benchmark"]
+    fn benchmark_search_rows() {
+        use std::time::Instant;
+        let mut st = SearchState::default();
+        for _ in 0..200 {
+            st.append_result(search_test_file(100));
+        }
+        let start = Instant::now();
+        for _ in 0..100 {
+            let mut rows = Vec::with_capacity(st.total + st.results.len());
+            for (fi, f) in st.results.iter().enumerate() {
+                rows.push(SearchRow::File(fi));
+                rows.extend((0..f.hits.len()).map(|hi| SearchRow::Hit(fi, hi)));
+            }
+            std::hint::black_box(rows);
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            st.refresh_rows();
+            std::hint::black_box(&st.rows);
+        }
+        eprintln!("100 frames: rebuild {:?}, cached {:?}", old, start.elapsed());
     }
 }

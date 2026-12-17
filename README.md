@@ -183,6 +183,21 @@ cargo run --release -- [folder-or-file]
 
 On Linux you need the usual windowing dev packages (see `.github/workflows/build.yml`).
 
+### Performance checks
+
+Run the four local benchmarks in sequence on an otherwise idle machine.
+
+```sh
+cargo test --release --locked benchmark_ -- --ignored --nocapture --test-threads=1
+```
+
+- **Explorer** loads a synthetic tree of 100,000 files into memory. It times the first layout separately from 100 subsequent frames in a 320 × 800 point viewport.
+- **Search results** compares 100 rebuilds of the row list for 20,000 matches across 200 files with 100 accesses to unchanged rows.
+- **Find** compares 100 conversions of the first 10,000 character ranges with a single search for 20,000 matches in Unicode text and 100 accesses to the cached byte ranges.
+- **Document snapshots** compares four independent copies with four readers sharing the same revision, for 100 revisions each of 64 KiB and 2 MiB documents.
+
+The Explorer test runs egui without a GPU. The other tests isolate data preparation and cache access. Compare repeated runs on the same machine. The timings exclude real filesystem and language-server latency.
+
 ## Shortcuts
 
 `Ctrl` on Windows and Linux, `Cmd` on macOS.

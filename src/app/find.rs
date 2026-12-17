@@ -2,7 +2,7 @@ use super::{App, Doc, Instant, Tab, background, ic, receive, toggle};
 use crate::{replace, search};
 use eframe::egui::{self, Key, Modifiers};
 use std::ops::Range;
-use std::sync::mpsc::Receiver;
+use std::sync::{Arc, mpsc::Receiver};
 
 const QUERY: &str = "file-find-query";
 const REPLACEMENT: &str = "file-find-replacement";
@@ -19,7 +19,7 @@ impl Target {
     }
 }
 
-type Matches = Result<Vec<Range<usize>>, String>;
+type Matches = Result<replace::Matches, String>;
 type FindResult = (Target, Matches);
 type EditResult = (Target, Result<Option<replace::Edit>, String>);
 
@@ -120,13 +120,11 @@ impl App {
         }
     }
 
-    // The editor can consume these ranges when match highlighting is added.
-    #[allow(dead_code)]
-    pub(super) fn find_matches(&self) -> Option<&[Range<usize>]> {
+    pub(super) fn find_matches(&self) -> Option<Arc<Vec<Range<usize>>>> {
         let Some(Tab::File(doc)) = self.tabs.get(self.active) else {
             return None;
         };
-        self.find.matches(doc)
+        self.find.byte_matches(doc)
     }
 }
 
@@ -153,9 +151,20 @@ impl Find {
         self.replacement = "track".into();
     }
 
-    pub(super) fn matches(&self, doc: &Doc) -> Option<&[Range<usize>]> {
+    fn current_matches(&self, doc: &Doc) -> Option<&replace::Matches> {
         let (target, result) = self.cache.as_ref()?;
-        (self.open && target.is_current(doc, &self.opts)).then_some(result.as_ref().ok()?.as_slice())
+        if !self.open || !target.is_current(doc, &self.opts) {
+            return None;
+        }
+        result.as_ref().ok()
+    }
+
+    fn matches(&self, doc: &Doc) -> Option<&[Range<usize>]> {
+        Some(&self.current_matches(doc)?.chars)
+    }
+
+    pub(super) fn byte_matches(&self, doc: &Doc) -> Option<Arc<Vec<Range<usize>>>> {
+        Some(Arc::clone(&self.current_matches(doc)?.bytes))
     }
 
     pub(super) fn bar(&mut self, ui: &mut egui::Ui, doc: &mut Doc, dialog_open: bool) {
@@ -263,7 +272,8 @@ impl Find {
                 }
             }
             match self.cache.as_ref() {
-                Some((_, Ok(matches))) => {
+                Some((_, Ok(result))) => {
+                    let matches = &result.chars;
                     let current = if matches.is_empty() { 0 } else { self.current + 1 };
                     ui.weak(format!("{current} of {}", matches.len()));
                 }
@@ -311,6 +321,7 @@ impl Find {
 
     fn close(&mut self, doc: &mut Doc, ctx: &egui::Context) {
         self.open = false;
+        self.cache = None;
         self.reveal_from = None;
         self.pending_step = None;
         self.restore_focus = None;
@@ -349,14 +360,14 @@ impl Find {
                 (target, matches)
             }));
         } else {
-            let matches = replace::find(&doc.text, &target.opts, &doc.lang);
+            let matches = replace::find(&doc.text, &self.opts, &doc.lang);
             self.update_cache(doc, (target, matches));
         }
     }
 
     fn update_cache(&mut self, doc: &Doc, result: FindResult) {
         self.current = match &result.1 {
-            Ok(matches) => match_at(matches, doc.cursor.min(doc.anchor)),
+            Ok(matches) => match_at(&matches.chars, doc.cursor.min(doc.anchor)),
             Err(_) => 0,
         };
         self.cache = Some(result);
@@ -444,6 +455,79 @@ mod tests {
     use crate::commands::Command;
     use std::path::Path;
     use std::time::Duration;
+
+    fn test_doc(text: String) -> Doc {
+        Doc::new(42, Path::new("find.txt"), text, false, Default::default(), 4)
+    }
+
+    fn cache_matches(find: &mut Find, doc: &Doc, query: &str) {
+        find.open = true;
+        find.opts.query = query.into();
+        let target = Target {
+            id: doc.id,
+            version: doc.version,
+            opts: find.opts.clone(),
+        };
+        find.update_cache(doc, (target, replace::find(&doc.text, &find.opts, &doc.lang)));
+    }
+
+    #[test]
+    fn cached_byte_marks_cover_unicode_and_invalidate() {
+        let mut doc = test_doc("é🦀a é🦀a".into());
+        let mut find = Find::default();
+        cache_matches(&mut find, &doc, "é🦀");
+        assert_eq!(&**find.byte_matches(&doc).as_ref().unwrap(), &[0..6, 8..14]);
+        let cached = find.byte_matches(&doc).unwrap();
+        assert!(Arc::ptr_eq(&cached, &find.byte_matches(&doc).unwrap()));
+        doc.version += 1;
+        assert!(find.byte_matches(&doc).is_none());
+        cache_matches(&mut find, &doc, "a");
+        assert_eq!(&**find.byte_matches(&doc).as_ref().unwrap(), &[6..7, 14..15]);
+        find.opts.query = "changed".into();
+        assert!(find.byte_matches(&doc).is_none());
+    }
+
+    #[test]
+    fn cached_byte_marks_keep_matches_after_ten_thousand() {
+        let doc = test_doc("é ".repeat(10_002));
+        let mut find = Find::default();
+        cache_matches(&mut find, &doc, "é");
+        let marks = find.byte_matches(&doc).unwrap();
+        assert_eq!(marks.len(), 10_002);
+        assert_eq!(marks[10_001], 30_003..30_005);
+    }
+
+    #[test]
+    #[ignore = "release-mode timing benchmark"]
+    fn benchmark_cached_byte_marks() {
+        use crate::editor::buffer::LineIndex;
+        use std::hint::black_box;
+        let doc = test_doc("é needle\n".repeat(20_000));
+        let matches: Vec<_> = (0..20_000).map(|i| i * 9 + 2..i * 9 + 8).collect();
+        let ix = LineIndex::new(&doc.text);
+        let start = Instant::now();
+        for _ in 0..100 {
+            let old: Vec<_> = matches
+                .iter()
+                .take(10_000)
+                .map(|r| ix.char_to_byte(&doc.text, r.start)..ix.char_to_byte(&doc.text, r.end))
+                .collect();
+            black_box(old);
+        }
+        let old_time = start.elapsed();
+        let mut find = Find::default();
+        let start = Instant::now();
+        cache_matches(&mut find, &doc, "needle");
+        let build_time = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            black_box(find.byte_matches(&doc));
+        }
+        eprintln!(
+            "100 old conversions: {old_time:?}; cache build: {build_time:?}; 100 cached accesses: {:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn split_replacement_completes_after_focus_moves_and_rejects_stale_edits() {

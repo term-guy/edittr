@@ -304,7 +304,7 @@ impl App {
             self.ctx.request_repaint_after(delay);
             return;
         }
-        let (path, text) = (doc.path.clone(), doc.text.clone());
+        let (path, text) = (doc.path.clone(), self.snapshot.get(doc.id, doc.version, &doc.text));
         self.lsp.synced = Some(revision);
         self.lsp.sync_rx = Some(background(&self.ctx, move || client.sync_ready(&path, &text, revision)));
     }

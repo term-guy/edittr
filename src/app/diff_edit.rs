@@ -399,8 +399,8 @@ fn panes(
     } else {
         cx.find.bar(ui, right, cx.dialog_open);
     }
-    let left_marks: Vec<Range<usize>> = cx.find.matches(&live.left).map(<[_]>::to_vec).unwrap_or_default();
-    let right_marks: Vec<Range<usize>> = cx.find.matches(right).map(<[_]>::to_vec).unwrap_or_default();
+    let left_marks = cx.find.byte_matches(&live.left);
+    let right_marks = cx.find.byte_matches(right);
     let name = file_name(&path.to_string_lossy());
     let (left_label, right_label) = if live.editable() {
         (format!("{name} (base)"), format!("{name} (working copy)"))
@@ -427,7 +427,7 @@ fn panes(
         cx.settings,
         None,
         &[],
-        &left_marks,
+        left_marks.as_deref().map_or(&[], Vec::as_slice),
         3,
         Some(LiveDiffMarks {
             line_bg: &live.left_bg,
@@ -446,7 +446,7 @@ fn panes(
         cx.settings,
         None,
         &[],
-        &right_marks,
+        right_marks.as_deref().map_or(&[], Vec::as_slice),
         3,
         Some(LiveDiffMarks {
             line_bg: &live.right_bg,
@@ -542,14 +542,14 @@ fn inline_view(ui: &mut egui::Ui, d: &mut DiffTab, cx: &mut PaneCx) -> Option<us
     }
     let doc = d.inline_doc.as_deref_mut()?;
     cx.find.bar(ui, doc, cx.dialog_open);
-    let marks: Vec<Range<usize>> = cx.find.matches(doc).map(<[_]>::to_vec).unwrap_or_default();
+    let marks = cx.find.byte_matches(doc);
     let out = editor(
         ui,
         doc,
         cx.settings,
         None,
         &[],
-        &marks,
+        marks.as_deref().map_or(&[], Vec::as_slice),
         3,
         Some(LiveDiffMarks {
             line_bg: &d.inline_bg,

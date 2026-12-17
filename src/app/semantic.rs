@@ -250,7 +250,7 @@ impl App {
             let retry_ok = st.retry_at.is_none_or(|t| Instant::now() >= t);
             if quiet && retry_ok {
                 st.tokens_version = Some(version);
-                let (text, revision) = (doc.text.clone(), (doc.id, version));
+                let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, version));
                 let path = path.clone();
                 st.tokens_rx = Some(background(&ctx, move || {
                     let res = (|| {
@@ -258,7 +258,7 @@ impl App {
                         let tokens = client.semantic_tokens(&path, &text, revision, TIMEOUT)?;
                         Ok(tokens.map(|tokens| Tokens {
                             lines: token_lines(&text, &tokens, client.name == "clangd"),
-                            text: text.into(),
+                            text,
                         }))
                     })();
                     (revision.1, res)
@@ -313,7 +313,7 @@ impl App {
                 Some((k, since)) if *k == key => {
                     if since.elapsed() >= MARKS_AFTER_MOVE && !out.changed {
                         st.marks_wait = None;
-                        let (text, revision) = (doc.text.clone(), (doc.id, version));
+                        let (text, revision) = (self.snapshot.get(doc.id, doc.version, &doc.text), (doc.id, version));
                         let at = lsp_position(&text, word.start);
                         let launch = launch.clone();
                         let path = path.clone();

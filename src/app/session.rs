@@ -17,7 +17,7 @@ const SEARCH_FILTER_DEBOUNCE: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(super) struct FolderSet<T> {
     items: HashSet<T>,
-    revision: u64,
+    pub(super) revision: u64,
 }
 
 impl<T> Deref for FolderSet<T> {
@@ -169,6 +169,7 @@ impl Sessions {
 impl App {
     pub(super) fn reset_sidebar_ui(&mut self) {
         self.expanded = FolderSet::default();
+        self.explorer_rows = None;
         self.changes_collapsed = FolderSet::default();
         self.changes_rows = None;
         self.search_replace.shown = false;
@@ -272,6 +273,8 @@ impl App {
             self.apply_search_filters(loaded.search_filters);
             // Install the tree state before the sidebar can draw for this workspace.
             self.expanded.items = loaded.expanded;
+            self.expanded.revision += 1;
+            self.explorer_rows = None;
             self.changes_collapsed.items = loaded.changes_collapsed;
             if let Some(shown) = loaded.search_filters_shown {
                 self.search.show_filters = shown;

@@ -11,24 +11,35 @@ pub fn needs_background(text: &str) -> bool {
     text.len() > LARGE_FILE_BYTES
 }
 
-/// `lang`: the file's language (extension), for skipping comments (`Options::skip_comments`).
-pub fn find(text: &str, opts: &Options, lang: &str) -> Result<Vec<Range<usize>>, String> {
+/// Character offsets drive selection and navigation. Byte offsets drive painting.
+/// Both lists come from the same ordered, non-overlapping regex matches.
+#[derive(Default)]
+pub struct Matches {
+    pub chars: Vec<Range<usize>>,
+    pub bytes: std::sync::Arc<Vec<Range<usize>>>,
+}
+
+pub fn find(text: &str, opts: &Options, lang: &str) -> Result<Matches, String> {
     if opts.query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Matches::default());
     }
     let re = search::build_regex(opts)?;
     let skip = search::skipped(opts, lang, text);
     let (mut byte, mut chars) = (0, 0);
-    Ok(re
+    let (chars, bytes) = re
         .find_iter(text)
         .filter(|m| !comments::contains(&skip, m.start()))
         .map(|m| {
             let start = chars + text[byte..m.start()].chars().count();
             byte = m.end();
             chars = start + m.as_str().chars().count();
-            start..chars
+            (start..chars, m.start()..m.end())
         })
-        .collect())
+        .unzip();
+    Ok(Matches {
+        chars,
+        bytes: std::sync::Arc::new(bytes),
+    })
 }
 
 pub struct Edit {
@@ -227,7 +238,7 @@ mod tests {
         let mut o = opts("café");
         o.whole_word = true;
         o.match_case = true;
-        assert_eq!(find("猫 café cafés CAFÉ\r\ncafé", &o, "").unwrap(), [2..6, 19..23]);
+        assert_eq!(find("猫 café cafés CAFÉ\r\ncafé", &o, "").unwrap().chars, [2..6, 19..23]);
     }
 
     #[test]
@@ -244,7 +255,7 @@ mod tests {
     fn advances_past_zero_width_matches() {
         let mut o = opts("^");
         o.regex = true;
-        assert_eq!(find("a\nb", &o, "").unwrap(), [0..0, 2..2]);
+        assert_eq!(find("a\nb", &o, "").unwrap().chars, [0..0, 2..2]);
         let edit = document_edit("a\nb", &o, "猫", Some(0), "").unwrap().unwrap();
         assert_eq!(edit.text, "猫a\nb");
         assert_eq!(edit.next, Some(2));
@@ -256,8 +267,8 @@ mod tests {
         let text = "x = 1; // x\n/* x\nx */ x\n";
         let mut o = opts("x");
         o.skip_comments = true;
-        assert_eq!(find(text, &o, "c").unwrap(), [0..1, 22..23]);
-        assert_eq!(find(text, &o, "txt").unwrap().len(), 5);
+        assert_eq!(find(text, &o, "c").unwrap().chars, [0..1, 22..23]);
+        assert_eq!(find(text, &o, "txt").unwrap().chars.len(), 5);
         assert_eq!(project_count(text, &search::build_regex(&o).unwrap(), &o, "c"), 2);
         let edit = document_edit(text, &o, "y", None, "c").unwrap().unwrap();
         assert_eq!(edit.text, "y = 1; // x\n/* x\nx */ y\n");

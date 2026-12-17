@@ -103,7 +103,8 @@ impl App {
             self.ctx.request_repaint_after(delay);
             return;
         }
-        let (path, text, client) = (doc.path.clone(), doc.text.clone(), client.cloned());
+        let client = client.cloned();
+        let (path, text) = (doc.path.clone(), self.snapshot.get(doc.id, doc.version, &doc.text));
         let (root, ignored) = (self.root.clone(), self.ignored.clone());
         self.outline.rx = Some(background(&self.ctx, move || {
             let source = client.as_ref().map(Arc::downgrade);

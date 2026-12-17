@@ -118,10 +118,10 @@ pub(super) fn clipboard_image(path: &Path) -> Result<arboard::ImageData<'static>
 }
 
 enum Image {
-    Loading(Option<Receiver<Result<egui::ColorImage, String>>>),
+    Loading(Option<Receiver<Result<egui::ColorImage, String>>>, Duration),
     Ready(egui::TextureHandle),
     /// Retried after a moment: a pasted image may still be being written.
-    Failed(String, std::time::Instant),
+    Failed(String, Instant, Duration),
 }
 
 /// Wider images are scaled down when loaded (the preview is never that wide).
@@ -142,29 +142,35 @@ fn decode(path: &Path) -> Result<egui::ColorImage, String> {
 
 impl Images {
     fn get(&mut self, ctx: &egui::Context, path: &Path) -> &Image {
-        let retry = match self.map.get(path) {
-            None => true,
-            Some(Image::Failed(_, at)) => at.elapsed() >= std::time::Duration::from_secs(1),
-            _ => false,
+        // Pasted files may still be in flight. A permanently broken link should
+        // not wake an idle window and start a decoder thread every second.
+        let delay = match self.map.get(path) {
+            None => Some(Duration::from_secs(1)),
+            Some(Image::Failed(_, at, delay)) if window_focused(ctx) && at.elapsed() >= *delay => {
+                Some((*delay * 2).min(Duration::from_secs(30)))
+            }
+            _ => None,
         };
-        if retry {
+        if let Some(delay) = delay {
             let owned = path.to_owned();
-            self.map
-                .insert(path.to_owned(), Image::Loading(Some(background(ctx, move || decode(&owned)))));
+            self.map.insert(
+                path.to_owned(),
+                Image::Loading(Some(background(ctx, move || decode(&owned))), delay),
+            );
         }
         let entry = self.map.get_mut(path).expect("inserted above");
-        if let Image::Loading(rx) = entry
-            && let Some(result) = receive(rx)
-        {
-            *entry = match result {
-                Ok(image) => Image::Ready(ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)),
-                Err(err) => Image::Failed(err, std::time::Instant::now()),
-            };
-        } else if matches!(entry, Image::Loading(None)) {
-            *entry = Image::Failed("could not be read".into(), std::time::Instant::now());
+        if let Image::Loading(rx, delay) = entry {
+            match receive(rx) {
+                Some(Ok(image)) => *entry = Image::Ready(ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)),
+                Some(Err(err)) => *entry = Image::Failed(err, Instant::now(), *delay),
+                None if rx.is_none() => *entry = Image::Failed("could not be read".into(), Instant::now(), *delay),
+                None => {}
+            }
         }
-        if matches!(entry, Image::Failed(..)) {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if let Image::Failed(_, at, delay) = entry
+            && window_focused(ctx)
+        {
+            ctx.request_repaint_after(delay.saturating_sub(at.elapsed()));
         }
         entry
     }
@@ -777,10 +783,10 @@ fn image_ui(ui: &mut egui::Ui, doc: &Path, url: &str, alt: &str, images: &mut Im
         return;
     };
     match images.get(&ui.ctx().clone(), &file) {
-        Image::Loading(_) => {
+        Image::Loading(..) => {
             ui.weak(format!("Loading {label}…"));
         }
-        Image::Failed(err, _) => {
+        Image::Failed(err, ..) => {
             ui.colored_label(ui.visuals().warn_fg_color, format!("{} {label}: {err}", ic::WARNING))
                 .on_hover_text(file.display().to_string());
         }
@@ -907,6 +913,33 @@ fn preview_link(path: &Path, link: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_retries_pause_without_focus_and_back_off() {
+        let ctx = egui::Context::default();
+        let mut images = Images::default();
+        let path = Path::new("missing-preview-test.png");
+        let delay = Duration::from_secs(1);
+        images
+            .map
+            .insert(path.to_owned(), Image::Failed("missing".into(), Instant::now() - delay, delay));
+        for focused in [false, true] {
+            let mut raw = egui::RawInput {
+                focused,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(focused);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let image = images.get(ui.ctx(), path);
+                if focused {
+                    assert!(matches!(image, Image::Loading(_, d) | Image::Failed(_, _, d) if *d == delay * 2));
+                } else {
+                    assert!(matches!(image, Image::Failed(_, _, d) if *d == delay));
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn edited_block_source_lines() {

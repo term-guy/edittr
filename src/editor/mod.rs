@@ -1214,8 +1214,16 @@ pub fn show(
             uses.gamma_multiply(write),
             false,
         );
-        paint_ranges(&mut extras.global_marks.iter().cloned(), global, false);
-        paint_ranges(&mut extras.marks.iter().cloned(), mark, false);
+
+        if let (Some((first, _)), Some((last, _))) = (galleys.first(), galleys.last()) {
+            let start = ix.line_range(text, *first).start;
+            let end = ix.line_range(text, *last).end;
+            // Both search layers are sorted, non-overlapping regex matches.
+            for (ranges, color) in [(extras.global_marks, global), (extras.marks, mark)] {
+                let from = ranges.partition_point(|r| r.end <= start);
+                paint_ranges(&mut ranges[from..].iter().take_while(|r| r.start <= end).cloned(), color, false);
+            }
+        }
         // Other occurrences of the selected text (one selection on one line), in the visible lines.
         if opts.selection_matches
             && let [sel] = st.sels.as_slice()

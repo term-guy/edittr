@@ -230,7 +230,7 @@ impl App {
                 self.ctx.request_repaint_after(SETTLE - t.elapsed());
                 continue;
             }
-            let (text, version) = (doc.text.clone(), doc.version);
+            let (text, version) = (self.snapshot.get(doc.id, doc.version, &doc.text), doc.version);
             m.rx = Some(background(&self.ctx, move || diff(&base.text, &text, version)));
         }
     }

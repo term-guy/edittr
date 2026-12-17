@@ -365,6 +365,7 @@ impl App {
                 self.close_tabs(target.tabs(&self.tabs), true);
                 self.open_jobs.retain(|job| !target.contains(&job.path));
                 self.tree.retain(|p, _| p != parent && !target.contains(p));
+                self.explorer_rows = None;
                 self.tree_requested.retain(|p| !target.contains(p));
                 let expanded: Vec<_> = self.expanded.iter().filter(|p| target.contains(p)).cloned().collect();
                 for path in expanded {
@@ -585,7 +586,7 @@ mod tests {
                 |ui| {
                     app.begin_explorer_input(ui.ctx());
                     app.delete_dialog(ui.ctx());
-                    app.tree_dir(ui, &root, 0, &HashMap::new(), &mut open);
+                    app.explorer_list(ui, &root, &mut open);
                     app.explorer_delete_shortcut(ui.ctx());
                 },
             );
