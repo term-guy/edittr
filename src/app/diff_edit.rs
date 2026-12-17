@@ -839,10 +839,43 @@ impl App {
         matches!(self.tabs.get(i), Some(Tab::Diff(d)) if d.live.as_ref().is_some_and(|live| live.editable()) && !d.inline)
     }
 
+    fn stage_review_file(&mut self, repo: PathBuf, reviewed: crate::git::FileChange, next: Option<crate::git::FileChange>) {
+        // Git interprets bare paths as pathspecs. Review actions must affect only the named file.
+        let stage_path = format!(":(literal){}", reviewed.path);
+        self.spawn_vcs_in(
+            (repo.clone(), Vcs::Git),
+            super::VcsOperation::ReviewStage { repo, reviewed, next },
+            move |vcs, repo| vcs.stage(repo, Some(&stage_path), true),
+        );
+    }
+
     /// Draws the comparison in tab `active`, with its toolbar; returns a path to open, if any.
     pub(super) fn diff_tab_ui(&mut self, ui: &mut egui::Ui, active: usize) -> Option<PathBuf> {
         let live_diff = self.is_live_diff(active);
         let Tab::Diff(d) = &self.tabs[active] else { return None };
+        let review = match &d.source {
+            DiffSource::Vcs {
+                repo,
+                vcs: Vcs::Git,
+                change,
+                staged,
+            } if self.repository().is_some_and(|(r, v)| r == *repo && v == Vcs::Git) => {
+                let changes = if *staged { &self.status.staged } else { &self.status.unstaged };
+                let (previous, next) = review_neighbors(changes, &change.path);
+                let dirty = self
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(tab, Tab::File(doc) if doc.path == d.path && (doc.dirty() || doc.disk.is_some())));
+                let blocked = dirty
+                    || self.document_action_pending(|path| path == d.path)
+                    || self.search_replace.is_writing(&d.path)
+                    || !changes.iter().any(|file| file.path == change.path);
+                Some((repo.clone(), change.clone(), *staged, previous, next, blocked))
+            }
+            _ => None,
+        };
+        let mut review_step = None;
+        let mut review_stage = false;
         let immutable = matches!(d.source, DiffSource::Commit);
         // A reload is on its way (refresh_diff) when the patch is stale or was made with the
         // other line-ending option.
@@ -962,7 +995,27 @@ impl App {
             Some(_) => "· editable",
             None => "· read-only",
         };
-        ui.horizontal(|ui| {
+        if let Some((_, _, staged, previous, next, blocked)) = &review {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(if *staged { "Staged" } else { "Working tree" });
+                if ui.add_enabled(previous.is_some(), egui::Button::new("Previous file")).clicked() {
+                    review_step = previous.clone();
+                }
+                if ui.add_enabled(next.is_some(), egui::Button::new("Next file")).clicked() {
+                    review_step = next.clone();
+                }
+                if !staged {
+                    let enabled = self.bg_task.is_none() && self.diff_rx.is_none() && !blocked;
+                    let label = if next.is_some() { "Stage file and next" } else { "Stage file" };
+                    review_stage = ui
+                        .add_enabled(enabled, egui::Button::new(label))
+                        .on_disabled_hover_text("Save or reload pending changes and wait for file operations to finish.")
+                        .on_hover_text("Stage the entire file on disk")
+                        .clicked();
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             if ui.button(format!("{} Open file", ic::ARROW_SQUARE_OUT)).clicked() {
                 open_path = Some(path.clone());
             }
@@ -1029,13 +1082,99 @@ impl App {
             self.hunk_action(active, action, false, None);
             ui.ctx().request_repaint();
         }
+        if let Some((repo, reviewed, staged, _, next, _)) = review {
+            if let Some(change) = review_step {
+                self.open_diff(&change, staged);
+            } else if review_stage {
+                self.stage_review_file(repo, reviewed, next);
+            }
+        }
         open_path
     }
+}
+
+fn review_neighbors(changes: &[crate::git::FileChange], path: &str) -> (Option<crate::git::FileChange>, Option<crate::git::FileChange>) {
+    let index = changes.iter().position(|change| change.path == path);
+    (
+        index.and_then(|i| i.checked_sub(1)).and_then(|i| changes.get(i)).cloned(),
+        index.and_then(|i| changes.get(i + 1)).cloned(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_and_advance_only_stages_the_reviewed_path() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = crate::settings::SettingsWriter::start();
+        let startup = crate::session::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        let dir = std::env::temp_dir().join(format!("edittr-review-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        crate::vcs::init_git(&dir).unwrap();
+        for name in ["a[1].txt", "a1.txt"] {
+            std::fs::write(dir.join(name), "modified").unwrap();
+        }
+        app.repo = Some(dir.clone());
+        app.vcs = Some(Vcs::Git);
+        let change = |name: &str| crate::git::FileChange {
+            path: name.into(),
+            code: '?',
+        };
+        let path = "a[1].txt";
+        let source = DiffSource::Vcs {
+            repo: dir.clone(),
+            vcs: Vcs::Git,
+            change: change(path),
+            staged: false,
+        };
+        app.show_tab(Tab::Diff(Box::new(DiffTab::new(
+            path.into(),
+            dir.join(path),
+            "",
+            source,
+            false,
+            false,
+        ))));
+        app.stage_review_file(dir.clone(), change(path), Some(change("a1.txt")));
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while app.bg_task.is_some() || app.diff_rx.is_some() {
+            app.poll_vcs(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = Vcs::Git.status(&dir).unwrap();
+        assert_eq!(status.staged.len(), 1);
+        assert_eq!(status.staged[0].path, path);
+        assert!(matches!(&app.tabs[app.active], Tab::Diff(d) if d.path == dir.join("a1.txt")));
+        drop(app);
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn review_neighbors_stop_at_ends_and_ignore_missing_files() {
+        let changes: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|path| crate::git::FileChange {
+                path: path.into(),
+                code: 'M',
+            })
+            .collect();
+        let names = |(a, b): (Option<crate::git::FileChange>, Option<crate::git::FileChange>)| (a.map(|c| c.path), b.map(|c| c.path));
+        assert_eq!(names(review_neighbors(&changes, "a")), (None, Some("b".into())));
+        assert_eq!(names(review_neighbors(&changes, "b")), (Some("a".into()), Some("c".into())));
+        assert_eq!(names(review_neighbors(&changes, "c")), (Some("b".into()), None));
+        assert_eq!(names(review_neighbors(&changes, "missing")), (None, None));
+    }
 
     fn live(base: &str) -> LiveDiff {
         LiveDiff::new(Path::new("a.txt"), base.into(), None)

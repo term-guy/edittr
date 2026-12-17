@@ -33,12 +33,16 @@ struct BufferEdit {
     id: u64,
     version: u64,
     edit: replace::Edit,
+    preview: Vec<String>,
+    selected: bool,
 }
 
 struct DiskEdit {
     path: PathBuf,
     digest: [u8; 32],
     count: usize,
+    preview: Vec<String>,
+    selected: bool,
 }
 
 struct Plan {
@@ -47,6 +51,105 @@ struct Plan {
     buffers: Vec<BufferEdit>,
     disk: Vec<DiskEdit>,
     occurrences: usize,
+    preview_index: usize,
+}
+
+impl Plan {
+    fn selection(&self) -> (usize, usize) {
+        self.buffers
+            .iter()
+            .filter(|e| e.selected)
+            .map(|e| e.edit.count)
+            .chain(self.disk.iter().filter(|e| e.selected).map(|e| e.count))
+            .fold((0, 0), |(count, files), hits| (count + hits, files + 1))
+    }
+
+    fn select_all(&mut self, value: bool) {
+        for e in &mut self.buffers {
+            e.selected = value;
+        }
+        for e in &mut self.disk {
+            e.selected = value;
+        }
+    }
+
+    fn keep_selected(&mut self) {
+        self.buffers.retain(|edit| edit.selected);
+        self.disk.retain(|edit| edit.selected);
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let area = ui.ctx().content_rect();
+        ui.set_width((area.width() - 48.0).clamp(200.0, 680.0));
+        ui.heading("Preview replacements");
+        ui.weak("Open files change in the editor. Other selected files are written to disk.");
+        ui.horizontal(|ui| {
+            if ui.small_button("Select all").clicked() {
+                self.select_all(true);
+            }
+            if ui.small_button("Select none").clicked() {
+                self.select_all(false);
+            }
+        });
+        let row_height = ui.spacing().interact_size.y;
+        let total = self.buffers.len() + self.disk.len();
+        egui::ScrollArea::vertical()
+            .id_salt("preview-files")
+            .max_height((area.height() * 0.26).min(230.0))
+            .show_rows(ui, row_height, total, |ui, range| {
+                for i in range {
+                    let (path, count, selected, scope) = if i < self.buffers.len() {
+                        let item = &mut self.buffers[i];
+                        (&item.path, item.edit.count, &mut item.selected, "Open")
+                    } else {
+                        let item = &mut self.disk[i - self.buffers.len()];
+                        (&item.path, item.count, &mut item.selected, "Disk")
+                    };
+                    let name = path.strip_prefix(&self.request.root).unwrap_or(path).display().to_string();
+                    ui.horizontal(|ui| {
+                        ui.checkbox(selected, "").on_hover_text(format!("Include {name}"));
+                        let button = egui::Button::selectable(i == self.preview_index, &name)
+                            .shortcut_text(format!("{scope} · {count}"))
+                            .truncate();
+                        if ui
+                            .add_sized([ui.available_width(), row_height], button)
+                            .on_hover_text(&name)
+                            .clicked()
+                        {
+                            self.preview_index = i;
+                        }
+                    });
+                }
+            });
+        ui.separator();
+        let index = self.preview_index;
+        let (path, preview) = if index < self.buffers.len() {
+            let item = &self.buffers[index];
+            (&item.path, &item.preview)
+        } else {
+            let item = &self.disk[index - self.buffers.len()];
+            (&item.path, &item.preview)
+        };
+        ui.add(egui::Label::new(path.strip_prefix(&self.request.root).unwrap_or(path).display().to_string()).truncate());
+        egui::ScrollArea::both()
+            .id_salt(("preview-lines", path))
+            .max_height((area.height() * 0.32).min(260.0))
+            .show(ui, |ui| {
+                for line in preview {
+                    ui.monospace(line);
+                }
+            });
+        ui.separator();
+        let (count, files) = self.selection();
+        ui.label(format!("{count} of {} matches selected across {files} files", self.occurrences));
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() {
+                ui.close();
+            }
+            ui.add_enabled(files > 0, egui::Button::new("Replace selected")).clicked()
+        })
+        .inner
+    }
 }
 
 #[derive(Default)]
@@ -123,16 +226,8 @@ impl App {
                 if plan.occurrences == 0 {
                     self.message = "No replaceable matches found".into();
                     self.start_search(ctx);
-                } else if plan.request.file.as_ref().is_none_or(|file| {
-                    self.search
-                        .results
-                        .iter()
-                        .find(|f| &f.rel == file)
-                        .is_none_or(|f| f.truncated || plan.occurrences > f.hits.len())
-                }) {
-                    self.search_replace.confirmation = Some(plan);
                 } else {
-                    self.apply_project_replace(ctx, plan);
+                    self.search_replace.confirmation = Some(plan);
                 }
             }
             Some(Ok(_)) => self.message = "Search changed while counting replacements".into(),
@@ -142,27 +237,13 @@ impl App {
     }
 
     pub(super) fn project_replace_modal(&mut self, ctx: &egui::Context) {
-        let Some(plan) = &self.search_replace.confirmation else { return };
-        let modal = egui::Modal::new(egui::Id::unique("replace-in-files")).show(ctx, |ui| {
-            ui.heading("Replace in files");
-            ui.set_width(400.0);
-            let scope = plan
-                .request
-                .file
-                .clone()
-                .unwrap_or_else(|| format!("{} files", plan.buffers.len() + plan.disk.len()));
-            ui.label(format!("Replace {} occurrences in {scope}?", plan.occurrences));
-            ui.weak("This includes eligible matches beyond the displayed results.");
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    ui.close();
-                }
-                ui.button("Replace all").clicked()
-            })
-            .inner
-        });
+        let Some(plan) = &mut self.search_replace.confirmation else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::unique("replace-in-files")).show(ctx, |ui| plan.preview_ui(ui));
         if modal.inner {
-            let plan = self.search_replace.confirmation.take().unwrap();
+            let mut plan = self.search_replace.confirmation.take().unwrap();
+            plan.keep_selected();
             self.apply_project_replace(ctx, plan);
         } else if modal.should_close() {
             self.search_replace.confirmation = None;
@@ -257,25 +338,35 @@ fn prepare(request: Request, vcs: Option<Vcs>, mut open: HashMap<String, (PathBu
         }
         let path = request.root.join(&rel);
         let lang = search::lang_of(&rel);
-        let build_edit = |text| replace::project_edit(text, &re, &request.opts, &request.replacement, &lang);
+        let mut preview = Vec::new();
+        let mut build_edit =
+            |text: &str| replace::plan_project_edit(text, &re, &request.opts, &request.replacement, &lang, Some(&mut preview));
         if let Some((path, id, version, text)) = open.remove(&rel) {
             if let Some(edit) = build_edit(&text) {
                 occurrences += edit.count;
-                buffers.push(BufferEdit { path, id, version, edit });
+                buffers.push(BufferEdit {
+                    path,
+                    id,
+                    version,
+                    edit,
+                    preview,
+                    selected: true,
+                });
             }
         } else if validate_disk_file(&request.root, &path).is_ok()
             && let Some(bytes) = search::read_searchable(&path)
             && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some(edit) = build_edit(text)
         {
-            let count = replace::project_count(text, &re, &request.opts, &lang);
-            if count != 0 {
-                occurrences += count;
-                disk.push(DiskEdit {
-                    path,
-                    digest: Sha256::digest(&bytes).into(),
-                    count,
-                });
-            }
+            let count = edit.count;
+            occurrences += count;
+            disk.push(DiskEdit {
+                path,
+                digest: Sha256::digest(&bytes).into(),
+                count,
+                preview,
+                selected: true,
+            });
         }
     }
     Ok(Plan {
@@ -284,6 +375,7 @@ fn prepare(request: Request, vcs: Option<Vcs>, mut open: HashMap<String, (PathBu
         buffers,
         disk,
         occurrences,
+        preview_index: 0,
     })
 }
 
@@ -368,6 +460,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_bounds_unicode_and_additional_lines() {
+        let opts = search::Options {
+            query: "old".into(),
+            ..Default::default()
+        };
+        let re = search::build_regex(&opts).unwrap();
+        let text = format!("{}old\nold\nold", "猫".repeat(200));
+        let mut lines = Vec::new();
+        replace::plan_project_edit(&text, &re, &opts, "new\ninserted", "", Some(&mut lines)).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains('…'));
+        assert!(lines[1].contains("− old\n+ new\ninserted"));
+        for count in [20, 30] {
+            lines.clear();
+            replace::plan_project_edit(&"old\n".repeat(count), &re, &opts, "new", "", Some(&mut lines)).unwrap();
+            assert_eq!(lines.len(), count.min(21));
+        }
+    }
+
+    #[test]
     fn plans_unlimited_replacements_with_the_search_filters_and_open_buffers() {
         let root = std::env::temp_dir().join(format!("edittr-replace-test-{}", std::process::id()));
         fs::create_dir_all(root.join("ignored")).unwrap();
@@ -383,7 +495,7 @@ mod tests {
         fs::write(root.join("excluded.txt"), "word").unwrap();
         fs::write(root.join("other.rs"), "word").unwrap();
 
-        let plan = prepare(
+        let mut plan = prepare(
             Request {
                 root: root.clone(),
                 opts: search::Options {
@@ -405,6 +517,18 @@ mod tests {
         assert_eq!(plan.disk.len(), 2);
         assert_eq!(plan.buffers.len(), 1);
         assert_eq!(plan.buffers[0].edit.text, "unsaved\n<word>");
+        // Selection totals count only checked files, including unsaved buffers.
+        assert_eq!(plan.selection(), (1003, 3));
+        plan.disk[0].selected = false;
+        assert_eq!(plan.selection(), (plan.occurrences - plan.disk[0].count, 2));
+        plan.select_all(false);
+        assert_eq!(plan.selection(), (0, 0));
+        plan.select_all(true);
+        plan.buffers[0].selected = false;
+        plan.keep_selected();
+        assert_eq!(plan.selection(), (1002, 2));
+        assert!(plan.buffers.is_empty());
+
         assert_eq!(fs::read_to_string(&closed).unwrap(), many);
 
         // A disk edit made after confirmation was prepared must survive.

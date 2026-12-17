@@ -1,3 +1,4 @@
+mod activity;
 mod affix;
 mod assist;
 mod c_flags;
@@ -127,6 +128,7 @@ struct Doc {
     untitled: bool,
     /// Recovered copies require an explicit save, even for an empty file.
     recovered: bool,
+    focus_pane: Option<u8>,
     text: String,
     saved: String,
     crlf: bool,
@@ -188,6 +190,7 @@ impl Doc {
             path: path.to_path_buf(),
             untitled: false,
             recovered: false,
+            focus_pane: None,
             saved: text.clone(),
             disk: None,
             crlf,
@@ -298,12 +301,16 @@ impl Doc {
 
     /// 0-based line and UTF-16 column of the cursor (cached: it scans the text).
     fn line_col(&self) -> (usize, usize) {
+        self.line_col_at(self.cursor)
+    }
+
+    fn line_col_at(&self, cursor: usize) -> (usize, usize) {
         let (v, c, lc) = self.line_col_cache.get();
-        if v == self.version && c == self.cursor {
+        if v == self.version && c == cursor {
             return lc;
         }
-        let lc = goto::line_col16(&self.text, self.cursor);
-        self.line_col_cache.set((self.version, self.cursor, lc));
+        let lc = goto::line_col16(&self.text, cursor);
+        self.line_col_cache.set((self.version, cursor, lc));
         lc
     }
     fn name(&self) -> String {
@@ -333,13 +340,22 @@ impl Doc {
     /// selections, pending go-to and scroll requests. The split swaps in to draw itself and back after.
     fn swap_view(&mut self) {
         self.ed.swap_view(&self.text, self.version);
-        let chars = self.text.chars().count();
         let side = self.side.get_or_insert(SideView {
+            char_count: None,
             cursor: self.cursor,
             anchor: self.anchor,
             goto: None,
             goto_keeps_focus: false,
         });
+        // Both views swap on every frame. Only rescan after a document change.
+        let chars = match side.char_count {
+            Some((version, count)) if version == self.version => count,
+            _ => {
+                let count = self.text.chars().count();
+                side.char_count = Some((self.version, count));
+                count
+            }
+        };
         std::mem::swap(&mut self.cursor, &mut side.cursor);
         std::mem::swap(&mut self.anchor, &mut side.anchor);
         std::mem::swap(&mut self.goto, &mut side.goto);
@@ -509,6 +525,7 @@ impl DiffTab {
 
 /// The part of a document's state that belongs to one editor view (see `Doc::swap_view`).
 struct SideView {
+    char_count: Option<(u64, usize)>,
     cursor: usize,
     anchor: usize,
     goto: Option<(usize, usize)>,
@@ -617,6 +634,11 @@ type DetectedRepo = Option<(PathBuf, Vcs)>;
 
 enum VcsOperation {
     Change(&'static str),
+    ReviewStage {
+        repo: PathBuf,
+        reviewed: FileChange,
+        next: Option<FileChange>,
+    },
     Hunk(&'static str, PathBuf),
     History(&'static str),
     Graph(vcs::HistoryAction),
@@ -629,6 +651,7 @@ impl VcsOperation {
     fn label(&self) -> &'static str {
         match self {
             Self::Change(label) | Self::History(label) | Self::Stash(label) | Self::Hunk(label, _) => label,
+            Self::ReviewStage { .. } => "Stage",
             Self::Graph(action) => action.label(),
             Self::Commit(..) => "Commit",
             Self::Discard(_) => "Discard",
@@ -702,9 +725,9 @@ pub struct App {
     explorer_scroll_to: Option<PathBuf>,
     /// The active tab (index, tab count) the tab strip last scrolled into view.
     tab_strip_shown: Option<(usize, usize)>,
-    /// A file opened by Ctrl/Cmd+click or Go to Definition, shown in a soft (temporary) tab: it is
-    /// closed once another tab is shown, unless its tab is double-clicked or the file is edited.
+    /// Explorer and definition previews share one replaceable tab until kept, edited or pinned.
     soft_tab: Option<PathBuf>,
+    pinned_tabs: HashSet<usize>,
     /// A folder shown from the path bar, highlighted until the next click in the tree.
     explorer_marked: Option<PathBuf>,
     explorer_selection: Option<delete::ExplorerSelection>,
@@ -755,6 +778,7 @@ pub struct App {
 
     bg_task: Option<VcsJob>,
     message: String,
+    activity: activity::Activity,
     quick_open: Option<QuickOpen>,
     picker: Option<navigation::Picker>,
     /// Tab shown in the side editor (Open to the Side).
@@ -897,6 +921,7 @@ impl App {
             explorer_scroll_to: None,
             tab_strip_shown: None,
             soft_tab: None,
+            pinned_tabs: Default::default(),
             explorer_marked: None,
             explorer_selection: None,
             deletion: None,
@@ -936,6 +961,7 @@ impl App {
             compare_path: None,
             bg_task: None,
             message: String::new(),
+            activity: Default::default(),
             quick_open: None,
             picker: None,
             split: None,
@@ -1026,7 +1052,7 @@ impl App {
         self.diff_rx = None;
         self.preview = None;
         self.preview_wanted = false;
-        self.split = None;
+        self.close_split();
         self.compare_path = None;
         self.ignored_off.clear();
         self.explorer_revealed = None;
@@ -1659,6 +1685,22 @@ impl App {
                                 self.pending_changes.paths.insert(path);
                             }
                             VcsOperation::History(_) => self.refresh_history(),
+                            VcsOperation::ReviewStage { repo, mut reviewed, next } => {
+                                let still_reviewing = matches!(self.tabs.get(self.active), Some(Tab::Diff(d)) if matches!(&d.source, DiffSource::Vcs { repo: current_repo, vcs: Vcs::Git, change, staged: false } if *current_repo == repo && change.path == reviewed.path));
+                                if still_reviewing
+                                    && self.diff_rx.is_none()
+                                    && self.repository().is_some_and(|(current, vcs)| current == repo && vcs == Vcs::Git)
+                                {
+                                    if let Some(next) = next {
+                                        self.open_diff(&next, false);
+                                    } else {
+                                        if reviewed.code == '?' {
+                                            reviewed.code = 'A';
+                                        }
+                                        self.open_diff(&reviewed, true);
+                                    }
+                                }
+                            }
                             VcsOperation::Graph(_) | VcsOperation::Change(_) | VcsOperation::Stash(_) | VcsOperation::Hunk(..) => {}
                         }
                     }
@@ -1673,6 +1715,7 @@ impl App {
                         }
                     }
                 }
+                self.activity.observe(&self.message);
                 if let Some(path) = hunk_path {
                     for tab in &mut self.tabs {
                         if let Tab::Diff(d) = tab
@@ -1836,6 +1879,31 @@ impl App {
             .collect()
     }
 
+    fn switch_pane(&mut self) {
+        let Some(side) = self.split else {
+            self.message = "Split the editor first".into();
+            return;
+        };
+        let right = !self.split_focused;
+        let index = if right { side } else { self.active };
+        let Some(Tab::File(doc)) = self.tabs.get_mut(index) else {
+            self.message = "Select a text file in the main pane first".into();
+            return;
+        };
+        // Focus the existing widget without moving its caret or replacing its selections.
+        doc.focus_pane = Some(u8::from(right));
+        self.split_focused = right;
+        self.ctx.request_repaint();
+    }
+
+    fn pane_accent(ui: &egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().line_segment(
+            [rect.left_top(), rect.right_top()],
+            egui::Stroke::new(2.0, ui.visuals().selection.stroke.color),
+        );
+    }
+
     /// The second editor (Open to the Side), on the right of the main one. It can show another
     /// file, or the same one with its own caret, selections, scroll and find bar.
     fn split_pane(&mut self, ui: &mut egui::Ui) {
@@ -1859,6 +1927,7 @@ impl App {
             })
             .collect();
         let dialog_open = !self.split_focused;
+        let switch_hint = commands::entry(Command::SwitchPane).shortcut_text(ui.ctx());
         let (mut close, mut goto, mut context_command, mut gutter_click, mut pick, mut focused) = (false, None, None, None, None, false);
         let split_find = &mut self.split_find;
         egui::Panel::right("split-pane")
@@ -1870,9 +1939,12 @@ impl App {
                 if same {
                     doc.swap_view();
                 }
+                if !dialog_open {
+                    Self::pane_accent(ui);
+                }
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("split-file")
-                        .selected_text(RichText::new(doc.name()).strong())
+                        .selected_text(RichText::new(if doc.dirty() { format!("● {}", doc.name()) } else { doc.name() }).strong())
                         .show_ui(ui, |ui| {
                             for (i, name) in &files {
                                 if ui.selectable_label(*i == si, name).clicked() {
@@ -1881,7 +1953,7 @@ impl App {
                             }
                         })
                         .response
-                        .on_hover_text("File shown in the split (Go to file opens here while the split has focus)");
+                        .on_hover_text(format!("Choose the file on the right. Switch panes with {switch_hint}."));
                     if same {
                         ui.weak("same file, own view");
                     }
@@ -1927,8 +1999,10 @@ impl App {
             self.close_split();
             return;
         }
-        if let Some(i) = pick.filter(|&i| i != si) {
+        if let Some(i) = pick {
             self.show_in_split(i);
+            self.split_focused = false;
+            self.switch_pane();
             return;
         }
         self.gutter_popup(ui, si, 1, gutter_click);
@@ -2172,14 +2246,26 @@ impl App {
         }
     }
 
+    fn close_unpinned_tabs(&mut self, idx: Vec<usize>) {
+        self.close_tabs(idx.into_iter().filter(|i| !self.pinned_tabs.contains(i)).collect(), false);
+    }
+
     /// Remove the tabs at `idx` (ascending) and show a neighbor of the active one if it was
     /// among them.
     fn remove_tabs(&mut self, idx: &[usize]) {
         if let Some(si) = self.split {
-            self.split = (!idx.contains(&si)).then(|| si - idx.iter().filter(|&&i| i < si).count());
+            match idx.binary_search(&si) {
+                Ok(_) => self.close_split(),
+                Err(before) => self.split = Some(si - before),
+            }
         }
         let active_closed = idx.contains(&self.active);
         let removed_before_active = idx.iter().filter(|&&i| i < self.active).count();
+        self.pinned_tabs = self
+            .pinned_tabs
+            .drain()
+            .filter_map(|i| idx.binary_search(&i).err().map(|before| i - before))
+            .collect();
         for &i in idx.iter().rev() {
             self.tabs.remove(i);
         }
@@ -3065,12 +3151,16 @@ impl App {
         let mut open = None;
         self.explorer_list(ui, &root, &mut open);
         self.read_tree_entries();
-        if let Some(p) = open {
-            self.open_file(&p);
+        if let Some((p, keep)) = open {
+            if keep {
+                self.open_file(&p);
+            } else {
+                self.open_soft(&p, file_open::Target::None);
+            }
         }
     }
 
-    fn explorer_list(&mut self, ui: &mut egui::Ui, root: &Path, open: &mut Option<PathBuf>) {
+    fn explorer_list(&mut self, ui: &mut egui::Ui, root: &Path, open: &mut Option<(PathBuf, bool)>) {
         let revision = self.expanded.revision;
         let cache = self
             .explorer_rows
@@ -3257,7 +3347,7 @@ impl App {
         self.open_recent(open, forget);
     }
 
-    fn tree_row(&mut self, ui: &mut egui::Ui, path: &Path, is_dir: bool, depth: usize, open: &mut Option<PathBuf>) {
+    fn tree_row(&mut self, ui: &mut egui::Ui, path: &Path, is_dir: bool, depth: usize, open: &mut Option<(PathBuf, bool)>) {
         let active = self.active_path() == Some(path);
         let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         let selected = self.explorer_selection.as_ref().is_some_and(|s| s.path == path);
@@ -3328,7 +3418,7 @@ impl App {
                 let row = row.interact(egui::Sense::click_and_drag());
                 self.explorer_row(&row, path, is_dir);
                 if row.clicked() {
-                    *open = Some(path.to_owned());
+                    *open = Some((path.to_owned(), row.double_clicked()));
                 }
                 row.context_menu(|ui| {
                     if ui.button(crate::reveal::LABEL).clicked() {
@@ -3469,6 +3559,17 @@ impl App {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY),
         );
+        if vcs == Vcs::Git
+            && self
+                .tabs
+                .iter()
+                .any(|tab| matches!(tab, Tab::File(doc) if doc.path.starts_with(&repo) && doc.dirty()))
+        {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "This repository has unsaved edits. Only staged content will be committed.",
+            );
+        }
         let commit_key = !self.stash_dialog_open() && ui.input_mut(|i| commands::entry(Command::Commit).consume(i));
         ui.horizontal(|ui| {
             let can = self.can_commit();
@@ -3622,6 +3723,8 @@ impl App {
                         Tab::Settings => format!("{} Settings", ic::GEAR),
                         Tab::Terminal(id) => self.terminals.get(*id).map(|tab| tab.label()).unwrap_or_default(),
                     };
+                    let pinned = self.pinned_tabs.contains(&i);
+                    let title = if pinned { format!("{} {title}", ic::PUSH_PIN) } else { title };
                     let soft = self.soft_tab.as_deref().is_some_and(|p| file_open::tab_is_file(tab, p));
                     let title = if soft {
                         RichText::new(title).italics()
@@ -3630,7 +3733,7 @@ impl App {
                     };
                     let r = ui.selectable_label(i == self.active, title);
                     let r = if soft {
-                        r.on_hover_text("Soft-opened: closes when another tab is shown. Double-click to keep it open.")
+                        r.on_hover_text("Preview: replaced by the next preview. Double-click to keep it open.")
                     } else {
                         r
                     };
@@ -3673,6 +3776,7 @@ impl App {
                                 ui.close();
                             }
                         };
+                        item(ui, if pinned { "Unpin Tab" } else { "Pin Tab" }, true, TabMenu::Pin(i));
                         item(ui, "Close", true, TabMenu::Close(i));
                         item(ui, "Close Others", n > 1, TabMenu::CloseOthers(i));
                         item(ui, "Close to the Right", i + 1 < n, TabMenu::CloseRight(i));
@@ -3732,8 +3836,16 @@ impl App {
         }
         match menu {
             Some(TabMenu::Close(i)) => self.close_tabs(vec![i], false),
-            Some(TabMenu::CloseOthers(i)) => self.close_tabs((0..self.tabs.len()).filter(|&j| j != i).collect(), false),
-            Some(TabMenu::CloseRight(i)) => self.close_tabs((i + 1..self.tabs.len()).collect(), false),
+            Some(TabMenu::Pin(i)) => {
+                if !self.pinned_tabs.remove(&i) {
+                    self.pinned_tabs.insert(i);
+                    if self.soft_tab.as_deref().is_some_and(|p| file_open::tab_is_file(&self.tabs[i], p)) {
+                        self.soft_tab = None;
+                    }
+                }
+            }
+            Some(TabMenu::CloseOthers(i)) => self.close_unpinned_tabs((0..self.tabs.len()).filter(|&j| j != i).collect()),
+            Some(TabMenu::CloseRight(i)) => self.close_unpinned_tabs((i + 1..self.tabs.len()).collect()),
             Some(TabMenu::CloseAll) => self.run_command(Command::CloseAllTabs),
             Some(TabMenu::Copy(text)) => ui.ctx().copy_text(text),
             Some(TabMenu::Format(i)) => self.format_document(i),
@@ -3877,6 +3989,9 @@ impl App {
         self.completion_keys(&ui.ctx().clone());
         if !self.markdown_pane(ui) {
             self.split_pane(ui);
+            if self.split.is_some() && !self.split_focused {
+                Self::pane_accent(ui);
+            }
         }
         let marks = self.find_matches();
         let global_marks = self.search_marks(active);
@@ -4023,6 +4138,15 @@ impl App {
 
     fn background_activity(&self, server: Option<&lsp::Client>) -> Vec<(String, Option<String>)> {
         let mut activity = Vec::new();
+        if self.save_batch_pending() || self.document_action_pending(|_| true) {
+            activity.push(("Saving or formatting files…".into(), None));
+        }
+        if self.search_replace.busy() && !self.search_replace.confirming() {
+            activity.push(("Preparing or applying replacements…".into(), None));
+        }
+        if self.tree_rx.is_some() {
+            activity.push(("Loading folders…".into(), None));
+        }
         if let Some(job) = &self.install {
             activity.push((job.progress.describe(job.command), None));
         }
@@ -4070,11 +4194,12 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        self.activity.observe(&self.message);
         let fps = self.settings.show_fps.then(|| match self.fps.current(Instant::now()) {
             (fps, Some(ms)) => format!("{fps} fps · {ms:.1} ms"),
             (fps, None) => format!("{fps} fps"),
         });
-        let index = self.live_diff_doc(self.active).unwrap_or(self.active);
+        let index = self.focused_document_index();
         let file = match self.tabs.get(index) {
             Some(Tab::File(doc)) => Some((doc, doc.ext())),
             _ => None,
@@ -4090,6 +4215,7 @@ impl App {
                 .map(Arc::as_ref)
         });
         let activity = self.background_activity(server);
+        let mut toggle_activity = false;
         let mut open_problems = false;
         let mut open_c_settings = false;
         let mut set_tab_size = None;
@@ -4101,6 +4227,10 @@ impl App {
                 ui.separator();
             }
             open_problems = self.problems.status_button(ui).clicked();
+            toggle_activity = ui
+                .selectable_label(self.activity.open, ic::INFO)
+                .on_hover_text("Activity and notifications")
+                .clicked();
             ui.separator();
             if let Some(text) = &fps {
                 ui.add(egui::Label::new(RichText::new(text).weak().monospace())).on_hover_text(
@@ -4163,7 +4293,13 @@ impl App {
                         }
                     });
                     file_command = file_open::format_status(ui, doc);
-                    let (line, col) = doc.line_col();
+                    let (line, col) = if self.split_focused && self.split == Some(self.active) {
+                        doc.side
+                            .as_ref()
+                            .map_or_else(|| doc.line_col(), |side| doc.line_col_at(side.cursor))
+                    } else {
+                        doc.line_col()
+                    };
                     ui.add(egui::Label::new(RichText::new(format!("Ln {}, Col {}", line + 1, col + 1)).weak()).truncate());
                 }
                 if let Some((first, _)) = activity.first() {
@@ -4187,16 +4323,29 @@ impl App {
                         .collect::<Vec<_>>()
                         .join("\n");
                     status_spinner(ui).on_hover_text(&tooltip);
-                    ui.add(egui::Label::new(label).truncate().show_tooltip_when_elided(false))
-                        .on_hover_text(tooltip);
+                    toggle_activity |= ui
+                        .add(
+                            egui::Label::new(label)
+                                .truncate()
+                                .sense(egui::Sense::click())
+                                .show_tooltip_when_elided(false),
+                        )
+                        .on_hover_text(tooltip)
+                        .clicked();
                 }
                 if !self.message.is_empty() {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(&self.message).truncate());
+                        toggle_activity |= ui
+                            .add(egui::Label::new(&self.message).truncate().sense(egui::Sense::click()))
+                            .clicked();
                     });
                 }
             });
         });
+        if toggle_activity {
+            self.activity.open = !self.activity.open;
+        }
+        self.activity.show(ui.ctx(), &activity, &mut self.message, &mut self.search);
         if open_problems {
             self.open_problems();
         }
@@ -4605,7 +4754,9 @@ impl eframe::App for App {
             });
             return;
         }
+        self.activity.observe(&self.message);
         self.poll_background(&ctx);
+        self.activity.observe(&self.message);
         self.file_drops(&ctx, || crate::pointer::position(frame, &ctx));
         self.notes_key_shortcuts(&ctx);
         self.explorer_rename_shortcut(&ctx);
@@ -4823,6 +4974,10 @@ fn editor(
     highlights: &[editor::highlights::Highlight],
 ) -> EditorOut {
     let id = ui.make_persistent_id(("editor", doc.id, pane));
+    if doc.focus_pane == Some(pane) {
+        doc.focus_pane = None;
+        ui.memory_mut(|memory| memory.request_focus(id));
+    }
     // A pending selection from elsewhere (search hit, go to definition): char range.
     // The main pane (0) takes it, so a file open in both panes jumps once.
     // The live diff's working-copy pane (3) is the only one shown while it is active; the split
@@ -5301,6 +5456,7 @@ fn badge(ui: &egui::Ui, rect: egui::Rect, n: usize, color_window: bool) {
 
 enum TabMenu {
     Close(usize),
+    Pin(usize),
     CloseOthers(usize),
     CloseRight(usize),
     CloseAll,

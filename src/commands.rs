@@ -73,6 +73,8 @@ pub(crate) enum Command {
     CloseAllTabs,
     ToggleTheme,
     SplitEditor,
+    SwitchPane,
+    Activity,
     FormatDocument,
     CSettings,
     NewWindow,
@@ -655,6 +657,12 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(CloseTab, "Close tab", &[KeyboardShortcut::new(CMD, Key::W)]),
     Entry::new(CloseAllTabs, "Close all tabs", &[]),
     Entry::new(OpenSettings, "Open settings", &[KeyboardShortcut::new(CMD, Key::Comma)]),
+    Entry::new(
+        SwitchPane,
+        "Focus other editor pane",
+        &[KeyboardShortcut::new(Modifiers::NONE, Key::F6)],
+    ),
+    Entry::new(Activity, "Show activity and notifications", &[]),
     Entry::new(ToggleTheme, "Toggle theme", &[]),
     Entry::new(ToggleSetting(Setting::ColorWindow), "Toggle whole window theme colors", &[]),
     Entry::new(

@@ -35,7 +35,7 @@ pub(super) struct OpenJob {
     focus: bool,
     /// Show it in the split editor (it had the focus when the file was asked for).
     into_split: bool,
-    /// Opened soft (Ctrl/Cmd+click, Go to Definition): see `App::soft_tab`.
+    /// Preview requested by Explorer or Go to Definition. See `App::soft_tab`.
     soft: bool,
     rx: Option<Receiver<Result<Opened, String>>>,
 }
@@ -104,8 +104,7 @@ pub(super) fn drop_hint(ctx: &egui::Context, area: egui::Rect, text: &str) {
 }
 
 impl App {
-    /// Closes the soft tab once another tab is shown (in the main editor), and keeps it for
-    /// good once its file is edited.
+    /// A preview remains eligible for replacement until edited, pinned or explicitly opened.
     pub(super) fn settle_soft_tab(&mut self) {
         let Some(path) = &self.soft_tab else { return };
         let Some(i) = self.tabs.iter().position(|tab| tab_is_file(tab, path)) else {
@@ -114,9 +113,6 @@ impl App {
         };
         if matches!(&self.tabs[i], Tab::File(d) if d.dirty()) {
             self.soft_tab = None;
-        } else if i != self.active && self.split != Some(i) {
-            self.soft_tab = None;
-            self.close_tab(i, false);
         }
     }
 
@@ -183,7 +179,7 @@ impl App {
         self.open_tab(path, target, false);
     }
 
-    /// Opens `path` in a soft tab (unless it is open already): the next file shown replaces it.
+    /// Opens `path` in a soft tab (unless it is open already): the next successful preview replaces it.
     pub(super) fn open_soft(&mut self, path: &Path, target: Target) {
         self.open_tab(path, target, true);
     }
@@ -221,6 +217,7 @@ impl App {
             job.focus = true;
             job.target = target;
             job.soft &= soft;
+            job.into_split = self.split.is_some() && self.split_focused;
             return;
         }
         let requested = path.clone();
@@ -333,9 +330,22 @@ impl App {
                 self.open_jobs.push(job);
                 continue;
             }
-            let index = self.tabs.len();
+            if job.soft && !job.focus {
+                continue;
+            }
             let path = job.path;
             let soft = (job.soft && job.focus && !job.into_split).then(|| path.clone());
+            if soft.is_some() && matches!(&result, Some(Ok(_))) {
+                self.settle_soft_tab();
+                if let Some(old) = self.soft_tab.take()
+                    && let Some(i) = self.tabs.iter().position(|tab| tab_is_file(tab, &old))
+                    && self.split != Some(i)
+                    && !self.pinned_tabs.contains(&i)
+                {
+                    self.close_tab(i, false);
+                }
+            }
+            let index = self.tabs.len();
             match result {
                 Some(Ok(Opened::Text(text))) => {
                     if self.tabs.iter().any(|t| matches!(t, Tab::File(doc) if doc.path == path)) {
@@ -361,7 +371,7 @@ impl App {
                 None => continue,
             }
             job.target.select(&mut self.tabs[index]);
-            if job.into_split && job.focus {
+            if job.into_split && self.split.is_some() && job.focus && matches!(self.tabs[index], Tab::File(_)) {
                 self.show_in_split(index);
                 self.record_tab_recent(index);
             } else if job.focus {

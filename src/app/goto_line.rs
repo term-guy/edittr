@@ -129,7 +129,10 @@ impl App {
     }
 
     pub(super) fn open_goto_line(&mut self) {
-        if matches!(self.tabs.get(self.active), Some(Tab::File(_) | Tab::Large(_) | Tab::Hex(_))) || self.goto_doc().is_some() {
+        if (self.split.is_some() && self.split_focused)
+            || matches!(self.tabs.get(self.active), Some(Tab::File(_) | Tab::Large(_) | Tab::Hex(_)))
+            || self.goto_doc().is_some()
+        {
             self.goto_line = Some(GotoLine {
                 text: String::new(),
                 focus: true,
@@ -141,8 +144,20 @@ impl App {
         if self.goto_line.is_none() {
             return;
         }
+        let index = self.split.filter(|_| self.split_focused).unwrap_or(self.active);
+        let same = self.split_focused && self.split == Some(self.active);
+        if same && let Some(Tab::File(doc)) = self.tabs.get_mut(index) {
+            doc.swap_view();
+        }
+        self.show_goto_line(ctx, index);
+        if same && let Some(Tab::File(doc)) = self.tabs.get_mut(index) {
+            doc.swap_view();
+        }
+    }
+
+    fn show_goto_line(&mut self, ctx: &egui::Context, index: usize) {
         let doc_hint = |doc: &super::Doc| line_hint(doc.line_col().0 + 1, doc.text.lines().count().max(1));
-        let (hint, hex_size) = match self.tabs.get(self.active) {
+        let (hint, hex_size) = match self.tabs.get(index) {
             Some(Tab::File(doc)) => (doc_hint(doc), None),
             Some(Tab::Large(v)) => (line_hint(v.window.0 + 1, v.index.lines()), None),
             Some(Tab::Hex(v)) if v.size() != 0 => (v.goto_hint(), Some(v.size())),
@@ -158,7 +173,7 @@ impl App {
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut go = None;
         let mut offset = None;
-        let hex_view = match self.tabs.get(self.active) {
+        let hex_view = match self.tabs.get(index) {
             Some(Tab::Hex(v)) => Some(&**v),
             _ => None,
         };
@@ -201,7 +216,7 @@ impl App {
                 }
             });
         if let Some((line, col)) = go {
-            match self.tabs.get_mut(self.active) {
+            match self.tabs.get_mut(index) {
                 Some(Tab::File(doc)) => select_target(doc, LineTarget { line, col, end: None }),
                 Some(Tab::Large(v)) => v.scroll_to = Some(line.min(v.index.lines().saturating_sub(1))),
                 _ => {
@@ -213,7 +228,7 @@ impl App {
             close = true;
         }
         if let Some(offset) = offset
-            && let Some(Tab::Hex(viewer)) = self.tabs.get_mut(self.active)
+            && let Some(Tab::Hex(viewer)) = self.tabs.get_mut(index)
         {
             viewer.go_to(offset);
             close = true;

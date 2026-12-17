@@ -33,6 +33,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Tab size**: click "Tab size: N" in the status bar (or the command palette) to set how wide tabs are drawn and how many spaces files without an indentation style of their own indent with
 - **Files changed outside edittr**: nothing is reloaded behind your back. A bar offers **Reload**, **Compare** (the disk version against the editor text) or **Keep mine**
 - **New file / New folder** (`Ctrl/Cmd+N`, the buttons in the Explorer header, or right-click a folder): type a name, subfolders included (`notes/todo.md`); the file is created and opened, and an existing file is never overwritten. With no folder open, New file asks where to save
+- **Preview tabs** let you browse files with a single click in the Explorer. Double-click or edit a preview to keep it. Right-click and choose **Pin Tab** to protect it from bulk close actions in this window.
 - **Open file** (`Ctrl/Cmd+O`) opens a file from the system picker without switching folders. You can also choose **Open File** on the start page.
 - **Save all** (`Ctrl/Cmd+Alt+S`) saves modified documents and asks where to save untitled files. Closing tabs, switching folders and quitting offer Save, Discard and Cancel. In a split, Save and Save As follow the focused pane.
 - **Crash recovery** keeps local snapshots of unsaved text in the edittr configuration folder. Snapshots are scheduled after a second of inactivity or every five seconds during continuous typing. After an interruption, choose **Restore** to open unsaved copies or **Discard** to remove the snapshots. The most recent edits may not have reached disk.
@@ -42,7 +43,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 
 ### Navigation
 
-- **Command palette** (`Ctrl/Cmd+Shift+P` or `F1`): every command and setting, fuzzy searched, the ones you last ran from it first
+- **Command palette** (`Ctrl/Cmd+Shift+P` or `F1`): search by name or aliases like `preferences`, `quick open` and `messages`. With an empty query, recent commands appear first, followed by commands relevant to the current view.
 - **Go to file** (`Ctrl/Cmd+P`): searches the files git tracks (or all files outside a repo), closest match first: the exact file name, then names starting with or containing what you typed, then looser matches. Add a line or range to jump there: `main.c:183`, `main.c:183:5`, `main.c:183-190` (also with `–` or `—`), as in repository links `main.c#L183` or `main.c#L183-L190`, or just `:183` for the current file
 - **Go to symbol** in the file (`Ctrl/Cmd+Shift+O`) or the workspace (`Ctrl/Cmd+T`)
 - **Outline** below the Explorer, following the cursor: symbols grouped into collapsible **Macros**, **Constants**, **Variables**, **Types** and **Functions** (collapsed groups are remembered), or in source order. For C/C++ it lists macros with their values, global and `static` variables, and functions
@@ -71,7 +72,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Search limits** are shown in the summary, including skipped files and incomplete folder listings. A `+` beside a file count means some matches are hidden. Search shows up to 1,000 matches per file and 20,000 overall. Replace counts eligible matches beyond those display limits.
 - **Find in file** (`Ctrl/Cmd+F`) starts with the selected text
 - **Include / exclude filters**: comma-separated globs such as `*.c,*.h` or `build/**,*.min.js`, saved per folder
-- **Replace in files**, previewed before anything is written
+- **Replace in files** shows before and after excerpts for the first 20 matching lines per file. Select which files to include and check the match count before applying all matches in those files.
 - **Ignored folders** per workspace: right-click a folder (in the Explorer or search results) and choose **Ignore folder**. Ignored folders are skipped by search and by the language servers, so their definitions never show up. In the Search panel's **Ignored** list each folder can be switched off (kept in the list) or removed with ✕
 
 ### Source control
@@ -79,6 +80,7 @@ A small, fast code editor with built-in git. It's a single native binary written
 - **Git and Subversion**, detected automatically. Large working copies stay fast: tested with 20,000 files and 8,000 pending changes
 - Staged and unstaged changes as a list or a tree (remembered), stage/unstage/discard per file, per folder (with a confirmation) or all, commit / amend, switch branches, fetch / pull (fast-forward only) / push
 - **Diffs** side by side or inline. For working-copy changes the right side is the real editor: edit, undo and save right there, with the changes recomputed as you type. **Ignore line endings** (on by default) hides CRLF/LF-only differences
+- **Git review** lets you move between files in the diff toolbar. Save edits first, then use **Stage file and next** to stage the entire file and continue reviewing.
 - **Graph and history**: the commits of all branches, newest first, with branch lanes, merges, branch and tag labels in their branch's color (a branch and its copy on origin are one branch; a cloud marks what is on a remote), and a first row for uncommitted changes. Older commits load while scrolling. Show all branches, the current one or the ones you pick; find commits by message, author, hash, branch or tag (Ctrl/Cmd+F); move with the arrow keys, Page Up/Down, Home and End. Ctrl/Cmd+click a second commit to compare the two. Selecting a commit shows its changed files as a tree with each file's diff (side by side or inline). Right-click a commit or a branch/tag label to check out (the branch itself, updated to origin's commits where possible, rather than a detached HEAD), create a branch or tag, reset (soft/mixed/hard), cherry-pick, revert, merge, delete a branch, or copy the hash, message, author or ref name. For Subversion, the log and blame are cached so the server isn't asked again, and history times are shown in local time
 - **File history**: the commits that changed a file (following renames), or only the selected lines (`git log -L`); pick one to see its change side by side. From the Explorer, tab or editor right-click menu, or the command palette
 - A **background watcher** keeps the Explorer colors and Source Control view up to date when files or the repository change outside the editor
@@ -87,7 +89,7 @@ Git runs through your installed `git` (and Subversion through `svn`), so your co
 
 ### Status bar
 
-Shows the language of the current file, the cursor position, problem counts, and what is running in the background (search, indexing, language server startup, git).
+Shows the language of the current file, the cursor position, problem counts, and what is running in the background (search, indexing, language server startup, git). Click the info icon to see running jobs, cancel a search or review the last 30 notifications for this window.
 
 ### Settings
 
@@ -233,6 +235,7 @@ The Explorer test runs egui without a GPU. The other tests isolate data preparat
 | `Ctrl/Cmd+/` | Toggle comment |
 | `Ctrl/Cmd+Alt+[` / `]` | Fold / unfold |
 | `Ctrl/Cmd+\` | Split editor |
+| `F6` | Switch focus between text panes |
 | ``Ctrl+` `` | Show the terminal panel, or hide it when it has the keyboard |
 | ``Ctrl+Shift+` `` | New terminal |
 | `Ctrl/Cmd+Shift+B` | Run build task |

@@ -401,6 +401,7 @@ impl App {
                         message
                     }
                 };
+                self.activity.observe(&self.message);
                 // A watcher event can arrive before the write's worker returns.
                 // Recheck this path after the job is removed, including a reopened tab.
                 self.pending_changes.paths.insert(path.to_owned());

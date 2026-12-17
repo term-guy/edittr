@@ -567,6 +567,64 @@ mod tests {
     }
 
     #[test]
+    fn explorer_previews_replace_clean_tabs_and_keep_edited_tabs() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        let root = fixture("preview");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        for path in [&a, &b, &c] {
+            fs::write(path, "text").unwrap();
+        }
+        fn open(app: &mut App, path: &Path) {
+            app.open_soft(path, super::super::file_open::Target::None);
+            for _ in 0..500 {
+                app.poll_open_files();
+                if app.open_jobs.is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            panic!("open did not finish");
+        }
+        open(&mut app, &a);
+        open(&mut app, &b);
+        assert!(!app.tabs.iter().any(|tab| super::super::file_open::tab_is_file(tab, &a)));
+        assert!(app.tabs.iter().any(|tab| super::super::file_open::tab_is_file(tab, &b)));
+        if let Some(Tab::File(doc)) = app.tabs.iter_mut().find(|tab| super::super::file_open::tab_is_file(tab, &b)) {
+            doc.text.push('!');
+            doc.version += 1;
+        }
+        open(&mut app, &c);
+        assert!(app.tabs.iter().any(|tab| super::super::file_open::tab_is_file(tab, &b)));
+        assert!(app.tabs.iter().any(|tab| super::super::file_open::tab_is_file(tab, &c)));
+        drop(app);
+        worker.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_tabs_survive_bulk_close_and_follow_remaining_tabs() {
+        let ctx = egui::Context::default();
+        let (mut app, worker) = test_app(&ctx);
+        app.tabs.clear();
+        app.tabs.push(Tab::Settings);
+        app.tabs.push(Tab::Graph);
+        app.tabs.push(Tab::Settings);
+        app.pinned_tabs.insert(1);
+        app.close_unpinned_tabs(vec![0, 1, 2]);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(matches!(app.tabs[0], Tab::Graph));
+        assert!(app.pinned_tabs.contains(&0));
+        app.close_tab(0, false);
+        assert!(app.tabs.is_empty());
+        assert!(app.pinned_tabs.is_empty());
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn explorer_click_opens_and_selects_the_file_and_escape_cancels_delete() {
         let ctx = egui::Context::default();
         let (mut app, worker) = test_app(&ctx);
@@ -609,7 +667,10 @@ mod tests {
                 pressed,
                 modifiers: Modifiers::NONE,
             }]);
-            assert_eq!(opened.as_deref(), (!pressed).then_some(path.as_path()));
+            assert_eq!(
+                opened.as_ref().map(|(path, keep)| (path.as_path(), *keep)),
+                (!pressed).then_some((path.as_path(), false))
+            );
         }
         let key = |key| {
             vec![egui::Event::Key {

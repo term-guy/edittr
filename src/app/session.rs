@@ -226,6 +226,8 @@ impl App {
             self.restore_workspace(None, None);
         } else {
             self.tabs.clear();
+            self.pinned_tabs.clear();
+            self.soft_tab = None;
             self.active = 0;
             self.clear_project();
         }
@@ -264,6 +266,8 @@ impl App {
                 loaded.requested_file = None;
             }
             self.tabs.clear();
+            self.pinned_tabs.clear();
+            self.soft_tab = None;
             self.active = 0;
             if let Some(root) = loaded.root {
                 self.activate_root(root, loaded.ignored);

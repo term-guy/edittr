@@ -99,6 +99,29 @@ impl Drop for Picker {
     }
 }
 
+/// Synonyms stay out of the visible command title and shortcut settings.
+fn command_aliases(command: Command) -> &'static [&'static str] {
+    use Command::*;
+    match command {
+        QuickOpen => &["quick open", "file picker", "search files"],
+        OpenFile => &["browse files"],
+        OpenFolder => &["open project", "open workspace"],
+        OpenSettings => &["preferences", "configuration"],
+        Find => &["search text"],
+        FindInFiles => &["global search", "project search", "replace in files"],
+        FormatDocument => &["clean", "prettify", "reformat"],
+        SourceControl => &["git", "version control", "changes", "svn"],
+        History => &["git log", "commit graph"],
+        FileHistory => &["git log file", "revisions"],
+        GoToLine => &["jump to line"],
+        GoToDefinition => &["jump to definition"],
+        SwitchPane => &["switch pane", "switch split"],
+        ToggleTerminal => &["shell", "console"],
+        Activity => &["messages", "background jobs", "errors"],
+        _ => &[],
+    }
+}
+
 impl Picker {
     fn new(mode: Mode) -> Self {
         Self {
@@ -130,20 +153,52 @@ impl Picker {
         self.reveal_selected = true;
         self.matches = if matches!(self.mode, Mode::Workspace) {
             (0..self.rows.len()).collect()
-        } else if self.recent_count > 0 && !self.query.trim().is_empty() {
-            fuzzy_filter_with_bonus(
-                &self.lower,
-                &self.query,
-                symbols::LIMIT,
-                Some(self.recent_count),
-                RECENT_COMMAND_BONUS,
-            )
         } else if matches!(self.mode, Mode::Commands) {
-            // Every command, the recent ones first.
-            fuzzy_filter(&self.lower, &self.query, self.rows.len(), None)
+            self.rank_commands()
         } else {
             fuzzy_filter(&self.lower, &self.query, symbols::LIMIT, None)
         };
+    }
+
+    fn rank_commands(&self) -> Vec<usize> {
+        let query = self.query.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        if query.is_empty() {
+            return (0..self.rows.len()).collect();
+        }
+        let mut matches = fuzzy_filter_with_bonus(&self.lower, &query, self.rows.len(), Some(self.recent_count), RECENT_COMMAND_BONUS);
+        let mut aliases = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            let Action::Command(command) = row.action else { continue };
+            if command_aliases(command).iter().any(|alias| alias.starts_with(&query)) {
+                aliases.push(index);
+            }
+        }
+        // Preserve the fuzzy scorer's ordering within each tier. Exact titles
+        // always win, then exact aliases, title prefixes, and looser matches.
+        let mut seen = vec![false; self.rows.len()];
+        matches.extend(aliases);
+        matches.retain(|&i| !std::mem::replace(&mut seen[i], true));
+        matches.sort_by_cached_key(|&i| {
+            let Action::Command(command) = self.rows[i].action else {
+                unreachable!()
+            };
+            let title = self.lower[i].trim_end_matches('…');
+            let aliases = command_aliases(command);
+            if title == query {
+                0
+            } else if aliases.contains(&query.as_str()) {
+                1
+            } else if title.starts_with(&query) {
+                2
+            } else if title.contains(&query) {
+                3
+            } else if aliases.iter().any(|s| s.starts_with(&query)) {
+                4
+            } else {
+                5
+            }
+        });
+        matches
     }
 
     fn schedule_workspace_search(&mut self, ctx: &egui::Context) {
@@ -452,6 +507,8 @@ impl App {
             Command::CSettings => self.open_c_settings(),
             Command::OpenSettings => self.open_settings(),
             Command::GenerateCompileDatabase => self.plan_compile_database(),
+            Command::Activity => self.activity.open = !self.activity.open,
+            Command::SwitchPane => self.switch_pane(),
             Command::SplitEditor => {
                 if self.preview.take().is_some() {
                     return;
@@ -463,7 +520,7 @@ impl App {
                 }
             }
             Command::CloseTab => self.close_tab(self.active, false),
-            Command::CloseAllTabs => self.close_tabs((0..self.tabs.len()).collect(), false),
+            Command::CloseAllTabs => self.close_unpinned_tabs((0..self.tabs.len()).collect()),
             Command::ToggleTheme => {
                 let preference = match self.ctx.theme() {
                     egui::Theme::Dark => egui::ThemePreference::Light,
@@ -474,9 +531,17 @@ impl App {
 
             Command::TabSize(n) => self.set_tab_size(n),
             Command::Editor(action) => {
-                if let Some(Tab::File(doc)) = self.tabs.get_mut(self.active) {
+                let index = self.split.filter(|_| self.split_focused).unwrap_or(self.active);
+                let same = self.split_focused && self.split == Some(self.active);
+                if let Some(Tab::File(doc)) = self.tabs.get_mut(index) {
+                    if same {
+                        doc.swap_view();
+                    }
                     if doc.ed.run(&mut doc.text, &mut doc.version, action) {
                         doc.edited_at = Some(Instant::now());
+                    }
+                    if same {
+                        doc.swap_view();
                     }
                 } else {
                     self.message = "Open a file first".into();
@@ -531,7 +596,18 @@ impl App {
                     .collect();
                 // Stable: the others keep their order.
                 let recent = |title: &str| self.recent_commands.position(title);
-                entries.sort_by_key(|entry| recent(entry.title).unwrap_or(usize::MAX));
+                let markdown = self.markdown_active();
+                let in_diff = matches!(self.tabs.get(self.active), Some(Tab::Diff(_)));
+                entries.sort_by_key(|entry| {
+                    let relevant = match entry.id {
+                        Command::Markdown(_) | Command::MarkdownPreview | Command::InsertImage => markdown,
+                        Command::NextChange | Command::PreviousChange | Command::StageHunk | Command::RevertHunk => in_diff,
+                        Command::SwitchPane => self.split.is_some(),
+                        Command::OpenFile | Command::OpenFolder | Command::NewFile => self.tabs.is_empty(),
+                        _ => false,
+                    };
+                    (recent(entry.title).unwrap_or(usize::MAX), !relevant)
+                });
                 picker.recent_count = entries.iter().take_while(|entry| recent(entry.title).is_some()).count();
                 picker.set_rows(
                     entries
@@ -777,6 +853,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pane_switch_preserves_active_tab_and_targets_the_other_editor() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = crate::settings::SettingsWriter::start();
+        let startup = crate::session::Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        app.new_untitled();
+        app.new_untitled();
+        app.show_in_split(0);
+        app.run_command(Command::SwitchPane);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.focused_document_index(), 0);
+        assert!(matches!(&app.tabs[0], Tab::File(doc) if doc.focus_pane == Some(1)));
+        app.run_command(Command::SwitchPane);
+        assert_eq!(app.focused_document_index(), 1);
+        app.show_in_split(1);
+        app.run_command(Command::SwitchPane);
+        assert!(app.split_focused);
+        assert!(matches!(&app.tabs[1], Tab::File(doc) if doc.focus_pane == Some(1)));
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn palette_lists_recently_used_commands_first() {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -816,6 +921,16 @@ mod tests {
             output.textures_delta.clear();
             assert!(app.picker.is_none());
         };
+        for (query, expected) in [
+            ("preferences", Command::OpenSettings),
+            ("quick open", Command::QuickOpen),
+            ("replace in files", Command::FindInFiles),
+            ("messages", Command::Activity),
+        ] {
+            let found = titles(&mut app, query);
+            assert_eq!(found[0], commands::entry(expected).title);
+            assert_eq!(found.iter().filter(|t| **t == found[0]).count(), 1);
+        }
         let before = titles(&mut app, "");
         let (explorer, sidebar) = (
             commands::entry(Command::Explorer).title,

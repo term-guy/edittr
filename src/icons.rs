@@ -36,6 +36,7 @@ pub const GIT_DIFF: &str = "\u{10027C}";
 pub const MAGNIFYING_GLASS: &str = "\u{10030C}";
 pub const MINUS: &str = "\u{10032A}";
 pub const MOON: &str = "\u{100330}";
+pub const PUSH_PIN: &str = "\u{1003E2}";
 pub const PLUS: &str = "\u{1003D4}";
 pub const SUN: &str = "\u{100472}";
 pub const TRASH: &str = "\u{1004A6}";
@@ -136,6 +137,7 @@ mod tests {
             ui.fonts_mut(|fonts| {
                 for icon in [
                     INFO,
+                    PUSH_PIN,
                     LIGHTBULB,
                     WARNING,
                     X_CIRCLE,

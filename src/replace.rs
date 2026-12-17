@@ -74,41 +74,62 @@ pub fn document_edit(text: &str, opts: &Options, replacement: &str, index: Optio
     Ok(edit.finish(None))
 }
 
-pub fn project_count(text: &str, re: &Regex, opts: &Options, lang: &str) -> usize {
-    if !opts.regex && !re.is_match(text) {
-        return 0;
-    }
-    let skip = search::skipped(opts, lang, text);
-    let mut offset = 0;
-    text.split_inclusive('\n')
-        .map(|full| {
-            let start = offset;
-            offset += full.len();
-            re.find_iter(search::line_body(full))
-                .filter(|m| !m.is_empty() && !comments::contains(&skip, start + m.start()))
-                .count()
-        })
-        .sum()
+/// Use the same line boundaries and nonempty matches as the Search panel.
+pub fn project_edit(text: &str, re: &Regex, opts: &Options, replacement: &str, lang: &str) -> Option<Edit> {
+    plan_project_edit(text, re, opts, replacement, lang, None)
 }
 
-/// Use the same line boundaries and nonempty matches as the Search panel.
-/// The builder copies line endings directly from the original text.
-pub fn project_edit(text: &str, re: &Regex, opts: &Options, replacement: &str, lang: &str) -> Option<Edit> {
+/// Generate excerpts from the actual expanded replacement, without a second regex scan.
+/// The original line number stays accurate even when an earlier replacement adds lines.
+pub fn plan_project_edit(
+    text: &str,
+    re: &Regex,
+    opts: &Options,
+    replacement: &str,
+    lang: &str,
+    mut preview: Option<&mut Vec<String>>,
+) -> Option<Edit> {
     if !opts.regex && !re.is_match(text) {
         return None;
     }
     let skip = search::skipped(opts, lang, text);
     let mut edit = Builder::new(text, replacement, opts.regex);
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        for caps in re.captures_iter(search::line_body(line)) {
-            if !caps.get_match().is_empty() && !comments::contains(&skip, offset + caps.get_match().start()) {
+    for (line_no, full) in text.split_inclusive('\n').enumerate() {
+        let line = search::line_body(full);
+        let mut first = None;
+        for caps in re.captures_iter(line) {
+            let m = caps.get_match();
+            if !m.is_empty() && !comments::contains(&skip, offset + m.start()) {
+                first.get_or_insert_with(|| (m.start(), edit.output.len() + (offset - edit.copied)));
                 edit.add(&caps, offset);
             }
         }
-        offset += line.len();
+        if let (Some(lines), Some((at, output_start))) = (preview.as_deref_mut(), first) {
+            if lines.len() < 20 {
+                let before = excerpt(line, "", at);
+                let after = excerpt(&edit.output[output_start..], &line[edit.copied - offset..], at);
+                lines.push(format!("Line {}\n− {before}\n+ {after}", line_no + 1));
+            } else if lines.len() == 20 {
+                lines.push("Showing the first 20 matching lines. All matches in this file are included.".into());
+            }
+        }
+        offset += full.len();
     }
     edit.finish(None)
+}
+
+fn excerpt(text: &str, tail: &str, at: usize) -> String {
+    let start = text.floor_char_boundary(at.saturating_sub(40));
+    let mut chars = text[start..].chars().chain(tail.chars());
+    let mut out: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    if start > 0 {
+        out.insert(0, '…');
+    }
+    out
 }
 
 /// Regex replacements understand `\t`, `\n` and `\\` (a tab, a line break, a backslash);
@@ -269,7 +290,10 @@ mod tests {
         o.skip_comments = true;
         assert_eq!(find(text, &o, "c").unwrap().chars, [0..1, 22..23]);
         assert_eq!(find(text, &o, "txt").unwrap().chars.len(), 5);
-        assert_eq!(project_count(text, &search::build_regex(&o).unwrap(), &o, "c"), 2);
+        assert_eq!(
+            project_edit(text, &search::build_regex(&o).unwrap(), &o, "x", "c").unwrap().count,
+            2
+        );
         let edit = document_edit(text, &o, "y", None, "c").unwrap().unwrap();
         assert_eq!(edit.text, "y = 1; // x\n/* x\nx */ y\n");
         let edit = document_edit(text, &o, "y", Some(1), "c").unwrap().unwrap();
