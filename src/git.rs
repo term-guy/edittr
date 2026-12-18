@@ -9,6 +9,7 @@ use std::process::{Command, Output, Stdio};
 
 pub(crate) use hunks::{BufferBase, apply_diff_hunk, stage_buffer_hunk};
 mod hunks;
+pub mod remotes;
 
 pub(crate) fn cmd(repo: &Path) -> Command {
     let mut c = Command::new("git");

@@ -29,6 +29,7 @@ mod notes_panel;
 mod outline;
 mod problems;
 mod recovery;
+mod remotes;
 mod rename_file;
 mod repositories;
 mod run_tasks;
@@ -645,12 +646,14 @@ enum VcsOperation {
     Commit(String, bool),
     Discard(PathBuf),
     Stash(&'static str),
+    /// Add, edit or remove a remote (Source control > Remotes).
+    Remote(&'static str),
 }
 
 impl VcsOperation {
     fn label(&self) -> &'static str {
         match self {
-            Self::Change(label) | Self::History(label) | Self::Stash(label) | Self::Hunk(label, _) => label,
+            Self::Change(label) | Self::History(label) | Self::Stash(label) | Self::Remote(label) | Self::Hunk(label, _) => label,
             Self::ReviewStage { .. } => "Stage",
             Self::Graph(action) => action.label(),
             Self::Commit(..) => "Commit",
@@ -743,6 +746,7 @@ pub struct App {
     was_focused: Option<bool>,
     branches: Vec<String>,
     stash: stash::State,
+    remotes: remotes::State,
     commit_msg: String,
     amend: bool,
 
@@ -935,6 +939,7 @@ impl App {
             was_focused: None,
             branches: Vec::new(),
             stash: stash::State::default(),
+            remotes: remotes::State::default(),
             commit_msg: String::new(),
             amend: false,
             graph: None,
@@ -1352,6 +1357,7 @@ impl App {
         self.status_gen += 1;
         self.branches.clear();
         self.stash = stash::State::default();
+        self.close_remotes();
         self.clear_stash_picker();
         if matches!(self.confirm, Some(Confirm::DropStash(_))) {
             self.confirm = None;
@@ -1663,6 +1669,7 @@ impl App {
                 };
                 let label = operation.label();
                 let refresh_graph = matches!(operation, VcsOperation::Graph(_) | VcsOperation::Stash(_));
+                let remote_changed = matches!(operation, VcsOperation::Remote(_));
                 match result {
                     Ok(out) => {
                         self.message = out
@@ -1684,7 +1691,7 @@ impl App {
                                 }
                                 self.pending_changes.paths.insert(path);
                             }
-                            VcsOperation::History(_) => self.refresh_history(),
+                            VcsOperation::History(_) | VcsOperation::Remote(_) => self.refresh_history(),
                             VcsOperation::ReviewStage { repo, mut reviewed, next } => {
                                 let still_reviewing = matches!(self.tabs.get(self.active), Some(Tab::Diff(d)) if matches!(&d.source, DiffSource::Vcs { repo: current_repo, vcs: Vcs::Git, change, staged: false } if *current_repo == repo && change.path == reviewed.path));
                                 if still_reviewing
@@ -1716,6 +1723,9 @@ impl App {
                     }
                 }
                 self.activity.observe(&self.message);
+                if remote_changed {
+                    self.remotes_changed();
+                }
                 if let Some(path) = hunk_path {
                     for tab in &mut self.tabs {
                         if let Tab::Diff(d) = tab
@@ -3551,6 +3561,13 @@ impl App {
             if icon_button(ui, ic::TREE_STRUCTURE).on_hover_text(vcs.history_title()).clicked() {
                 self.run_command(Command::History);
             }
+            if has_index
+                && icon_button(ui, ic::GEAR)
+                    .on_hover_text("Remotes (see and edit origin, upstream, …)")
+                    .clicked()
+            {
+                self.run_command(Command::ManageRemotes);
+            }
         });
         ui.add_space(4.0);
         ui.add(
@@ -3570,7 +3587,8 @@ impl App {
                 "This repository has unsaved edits. Only staged content will be committed.",
             );
         }
-        let commit_key = !self.stash_dialog_open() && ui.input_mut(|i| commands::entry(Command::Commit).consume(i));
+        let commit_key =
+            !self.stash_dialog_open() && !self.remotes_dialog_open() && ui.input_mut(|i| commands::entry(Command::Commit).consume(i));
         ui.horizontal(|ui| {
             let can = self.can_commit();
             let commit = ui.add_enabled(can, egui::Button::new(format!("{} Commit", ic::CHECK)));
@@ -4369,6 +4387,7 @@ impl App {
         self.lsp_edit_ui(ctx);
         self.graph_dialog(ctx);
         self.stash_dialog(ctx);
+        self.remotes_dialog(ctx);
         self.task_inputs_dialog(ctx);
         self.c_flags_dialogs(ctx);
         self.affix_dialog(ctx);

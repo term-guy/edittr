@@ -64,6 +64,7 @@ pub(crate) enum Command {
     ShowStashes,
     StashEntry(crate::vcs::StashAction),
     ViewStash,
+    ManageRemotes,
     Save,
     SaveAll,
     ReopenWithEncoding(Encoding),
@@ -106,8 +107,11 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn is_stash(self) -> bool {
-        matches!(self, Self::StashChanges | Self::ShowStashes | Self::StashEntry(_) | Self::ViewStash)
+    pub(crate) fn git_only(self) -> bool {
+        matches!(
+            self,
+            Self::StashChanges | Self::ShowStashes | Self::StashEntry(_) | Self::ViewStash | Self::ManageRemotes
+        )
     }
 }
 
@@ -637,6 +641,7 @@ pub(crate) static COMMANDS: &[Entry] = &[
     Entry::new(StashEntry(crate::vcs::StashAction::Pop), "Git: Pop stash…", &[]),
     Entry::new(StashEntry(crate::vcs::StashAction::Drop), "Git: Drop stash…", &[]),
     Entry::new(ViewStash, "Git: View stash diff…", &[]),
+    Entry::new(ManageRemotes, "Git: Remotes (see and edit origin, …)…", &[]),
     Entry::new(SaveAs, "Save as…", &[KeyboardShortcut::new(CMD_SHIFT, Key::S)]),
     Entry::new(Save, "Save", &[KeyboardShortcut::new(CMD, Key::S)]),
     Entry::new(SaveAll, "Save all", &[KeyboardShortcut::new(CMD.plus(Modifiers::ALT), Key::S)]),

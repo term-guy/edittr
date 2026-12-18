@@ -304,6 +304,7 @@ impl App {
             || self.deletion.is_some()
             || self.renaming.is_some()
             || self.stash_dialog_open()
+            || self.remotes_dialog_open()
         {
             return;
         }
@@ -425,6 +426,7 @@ impl App {
                 self.side_open = true;
             }
             Command::StashChanges => self.prompt_stash_changes(),
+            Command::ManageRemotes => self.open_remotes(),
             Command::ShowStashes => self.reveal_stashes(),
             Command::StashEntry(_) | Command::ViewStash => self.start_picker(cmd),
             Command::NextChange
@@ -585,7 +587,7 @@ impl App {
                 let mut picker = Picker::new(Mode::Commands);
                 let mut entries: Vec<_> = COMMANDS
                     .iter()
-                    .filter(|entry| !entry.id.is_stash() || self.vcs == Some(Vcs::Git))
+                    .filter(|entry| !entry.id.git_only() || self.vcs == Some(Vcs::Git))
                     .filter(|entry| {
                         self.vcs != Some(crate::vcs::Vcs::Svn)
                             || !matches!(
