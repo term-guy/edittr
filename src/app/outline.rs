@@ -127,16 +127,25 @@ impl App {
         let expanded = self.settings.outline_expanded;
         let header_height = ui.spacing().interact_size.y + 6.0;
         let available = ui.available_height();
-        let height = if expanded {
-            (available * 0.4).max(header_height)
+        let panel = if expanded {
+            // Leaves room for a few rows of both the outline and the file tree.
+            let min = (header_height * 4.0).min(available);
+            let max = (available - header_height * 4.0).max(min);
+            egui::Panel::bottom("outline")
+                .resizable(true)
+                .default_size(available * 0.4)
+                .size_range(min..=max)
         } else {
-            header_height
+            // Its own id, so expanding again restores the height the user chose.
+            egui::Panel::bottom("outline_collapsed")
+                .resizable(false)
+                .exact_size(header_height.min(available))
         };
-        egui::Panel::bottom("outline")
-            .resizable(false)
-            .exact_size(height.min(available))
+        panel
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)))
             .show(ui, |ui| {
+                // Keep the panel's size while its content is short ("No symbols found"): egui stores it from the content.
+                ui.set_min_height(ui.available_height());
                 ui.horizontal(|ui| {
                     let caret = if expanded { ic::CARET_DOWN } else { ic::CARET_RIGHT };
                     let label = RichText::new(format!("{caret} OUTLINE")).small().strong();
@@ -347,6 +356,78 @@ mod tests {
             panic!("expected an open file")
         };
         assert_eq!(doc.goto, Some((23, 26)));
+        drop(app);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dragging_the_outline_edge_resizes_it_and_collapsing_keeps_the_height() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let (writer, worker) = SettingsWriter::start();
+        let startup = Startup {
+            root: None,
+            file: None,
+            restore: false,
+            window: Default::default(),
+        };
+        let mut app = App::new(&cc, startup, Default::default(), writer, None);
+        // No snapshot: only the short "Finding symbols…" text is shown, which must not shrink the panel.
+        app.add_file_tab(
+            Path::new("outline-test.h"),
+            String::new(),
+            false,
+            crate::encoding::Encoding::default(),
+        );
+        // Returns the height left above the outline.
+        let render = |app: &mut App, events| {
+            let mut above = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(290.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.show_outline(ui);
+                    above = ui.available_rect_before_wrap().bottom();
+                },
+            );
+            output.textures_delta.clear();
+            above
+        };
+        let drag = |app: &mut App, from: f32, to: f32| {
+            let button = |y, pressed| egui::Event::PointerButton {
+                pos: egui::pos2(150.0, y),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(app, vec![egui::Event::PointerMoved(egui::pos2(150.0, from))]);
+            render(app, vec![button(from, true)]);
+            render(app, vec![egui::Event::PointerMoved(egui::pos2(150.0, to))]);
+            render(app, vec![button(to, false)]);
+            render(app, vec![egui::Event::PointerGone]);
+            render(app, Vec::new())
+        };
+        render(&mut app, Vec::new());
+        let initial = render(&mut app, Vec::new());
+        assert!((initial - 360.0).abs() < 10.0, "{initial}");
+        let resized = drag(&mut app, initial, 250.0);
+        assert!((resized - 250.0).abs() < 2.0, "{resized}");
+
+        app.settings.outline_expanded = false;
+        render(&mut app, Vec::new());
+        assert!(render(&mut app, Vec::new()) > 550.0);
+        app.settings.outline_expanded = true;
+        render(&mut app, Vec::new());
+        assert_eq!(render(&mut app, Vec::new()), resized);
+
+        // Neither the file tree nor the outline can be squeezed out.
+        let top = drag(&mut app, resized, 0.0);
+        assert!(top > 50.0, "{top}");
+        let bottom = drag(&mut app, top, 600.0);
+        assert!(bottom < 550.0, "{bottom}");
         drop(app);
         worker.join().unwrap();
     }
